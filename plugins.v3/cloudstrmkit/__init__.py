@@ -62,7 +62,7 @@ class CloudStrmKit(_PluginBase):
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
     # 插件版本
-    plugin_version = "0.10.20"
+    plugin_version = "0.10.21"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页
@@ -1914,7 +1914,7 @@ class CloudStrmKit(_PluginBase):
                             {
                                 "component": "VCardTitle",
                                 "props": {
-                                    "class": "d-flex align-center ga-2 text-subtitle-1"
+                                    "class": "d-flex align-center ga-2 text-subtitle-1 font-weight-medium"
                                 },
                                 "content": [
                                     {"component": "VIcon", "props": {"size": "20", "icon": icon}},
@@ -2001,21 +2001,23 @@ class CloudStrmKit(_PluginBase):
         play_nodes: List[dict] = []
         for item in play_items:
             status = item.get("status")
+            message = str(item.get("message") or "")
             play_nodes.append(
                 {
                     "component": "VListItem",
                     "props": {
-                        "title": str(item.get("time", "")),
+                        "title": Path(str(item.get("pan_path", ""))).name or "未知影片",
                         "subtitle": "{} · {} · {}".format(
+                            str(item.get("time", "")),
                             status,
-                            str(item.get("ua", ""))[:40],
-                            Path(str(item.get("pan_path", ""))).name,
+                            (message or str(item.get("ua", "")))[:48],
                         ),
                         "prepend-icon": (
                             "mdi-play-circle-outline"
                             if status == 302
                             else "mdi-alert-circle-outline"
                         ),
+                        "class": "csk-list-item",
                     },
                 }
             )
@@ -2039,6 +2041,7 @@ class CloudStrmKit(_PluginBase):
                     "title": Path(item.pan_path).name,
                     "subtitle": str(Path(item.pan_path).parent),
                     "prepend-icon": "mdi-file-video-outline",
+                    "class": "csk-list-item",
                 },
             }
             for item in recent_items
@@ -2097,7 +2100,11 @@ class CloudStrmKit(_PluginBase):
                         [
                             {
                                 "component": "VList",
-                                "props": {"density": "compact", "max-height": "360px", "class": "overflow-y-auto"},
+                                "props": {
+                                    "density": "compact",
+                                    "max-height": "360px",
+                                    "class": "overflow-y-auto v-list-item-two-line",
+                                },
                                 "content": play_nodes,
                             }
                         ],
@@ -2108,7 +2115,11 @@ class CloudStrmKit(_PluginBase):
                         [
                             {
                                 "component": "VList",
-                                "props": {"density": "compact", "max-height": "360px", "class": "overflow-y-auto"},
+                                "props": {
+                                    "density": "compact",
+                                    "max-height": "360px",
+                                    "class": "overflow-y-auto v-list-item-two-line",
+                                },
                                 "content": recent_nodes,
                             }
                         ],
