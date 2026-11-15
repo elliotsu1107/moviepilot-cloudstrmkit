@@ -62,7 +62,7 @@ class CloudStrmKit(_PluginBase):
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
     # 插件版本
-    plugin_version = "0.10.21"
+    plugin_version = "0.10.22"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页
@@ -2006,12 +2006,6 @@ class CloudStrmKit(_PluginBase):
                 {
                     "component": "VListItem",
                     "props": {
-                        "title": Path(str(item.get("pan_path", ""))).name or "未知影片",
-                        "subtitle": "{} · {} · {}".format(
-                            str(item.get("time", "")),
-                            status,
-                            (message or str(item.get("ua", "")))[:48],
-                        ),
                         "prepend-icon": (
                             "mdi-play-circle-outline"
                             if status == 302
@@ -2019,6 +2013,22 @@ class CloudStrmKit(_PluginBase):
                         ),
                         "class": "csk-list-item",
                     },
+                    "content": [
+                        {
+                            "component": "VListItemTitle",
+                            "props": {"class": "text-caption font-weight-medium"},
+                            "text": Path(str(item.get("pan_path", ""))).name or "未知影片",
+                        },
+                        {
+                            "component": "VListItemSubtitle",
+                            "props": {"class": "text-caption text-medium-emphasis"},
+                            "text": "{} · {} · {}".format(
+                                str(item.get("time", "")),
+                                status,
+                                (message or str(item.get("ua", "")))[:48],
+                            ),
+                        },
+                    ],
                 }
             )
         if not play_nodes:
@@ -2038,11 +2048,21 @@ class CloudStrmKit(_PluginBase):
             {
                 "component": "VListItem",
                 "props": {
-                    "title": Path(item.pan_path).name,
-                    "subtitle": str(Path(item.pan_path).parent),
                     "prepend-icon": "mdi-file-video-outline",
                     "class": "csk-list-item",
                 },
+                "content": [
+                    {
+                        "component": "VListItemTitle",
+                        "props": {"class": "text-caption font-weight-medium"},
+                        "text": Path(item.pan_path).name,
+                    },
+                    {
+                        "component": "VListItemSubtitle",
+                        "props": {"class": "text-caption text-medium-emphasis"},
+                        "text": str(Path(item.pan_path).parent),
+                    },
+                ],
             }
             for item in recent_items
         ]
