@@ -62,7 +62,7 @@ class CloudStrmKit(_PluginBase):
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
     # 插件版本
-    plugin_version = "0.10.22"
+    plugin_version = "0.10.23"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页
@@ -120,6 +120,7 @@ class CloudStrmKit(_PluginBase):
             self._u115,
             debug=self._config.debug,
             notifier=self._notifier,
+            log_path=data_dir / "play_logs.json",
         )
         self._attachments = AttachmentSyncer(self._config, self._u115, self._index)
         self._reconciler = Reconciler(

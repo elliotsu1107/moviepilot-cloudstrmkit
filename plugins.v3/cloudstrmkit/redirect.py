@@ -37,6 +37,7 @@ class PlayService:
         u115: U115Client,
         debug: bool = False,
         notifier: Optional[Any] = None,
+        log_path: Optional[Path] = None,
     ) -> None:
         """
         初始化播放服务。
@@ -46,6 +47,7 @@ class PlayService:
         :param u115: 115 客户端
         :param debug: 是否输出调试日志
         :param notifier: 通知器（播放失败告警）
+        :param log_path: 播放日志持久化文件路径（None 时不持久化）
         """
         self._index = index
         self._builder = builder
@@ -55,6 +57,8 @@ class PlayService:
         self._logs: "deque[Dict[str, Any]]" = deque(maxlen=PLAY_LOG_LIMIT)
         self._log_lock = threading.Lock()
         self._log_dedupe: Dict[str, float] = {}
+        self._log_path = log_path
+        self._load_logs()
 
     def handle(self, request: Request, entry_id: str, expires_at: int, signature: str) -> Response:
         """
@@ -211,13 +215,47 @@ class PlayService:
             )
         return Response(status_code=status, content=body, headers=headers)
 
+    def _load_logs(self) -> None:
+        """从磁盘恢复播放日志（重启后保留）。"""
+        if not self._log_path:
+            return
+        try:
+            if self._log_path.exists():
+                data = json.loads(self._log_path.read_text(encoding="utf-8"))
+                items = data.get("items") or []
+                for item in items[-PLAY_LOG_LIMIT:]:
+                    if isinstance(item, dict):
+                        self._logs.append(item)
+        except Exception as err:  # noqa: BLE001 - 损坏时忽略
+            logger.warning(f"【CloudStrmKit】播放日志恢复失败：{err}")
+
+    def _persist(self) -> None:
+        """把播放日志写入磁盘（原子替换）。"""
+        if not self._log_path:
+            return
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._log_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"items": list(self._logs)},
+                    ensure_ascii=False,
+                    indent=1,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self._log_path)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"【CloudStrmKit】播放日志保存失败：{err}")
+
     def _record(self, item: Dict[str, Any]) -> None:
         """
-        记录一条播放日志。
+        记录一条播放日志（内存 + 落盘）。
 
         :param item: 日志条目
         """
         self._logs.append(item)
+        self._persist()
 
     def recent_logs(self, limit: int = 50) -> list:
         """
