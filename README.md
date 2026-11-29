@@ -43,15 +43,35 @@ qB 下载完成 → MoviePilot 整理并上传 115（本地保留做种）
 1. 在 `<本地项目根>` 修改代码并提交 Git
 2. 运行同步脚本，把本地项目镜像到部署副本（部署目录不在脚本里硬编码，用参数或环境变量指定）：
 
+   Windows（robocopy）：
+
    ```powershell
    $env:CLOUDSTRMKIT_DEPLOY_DIR = '\\NAS\share\moviepilot\plugins-src\moviepilot-cloudstrmkit'
    powershell -ExecutionPolicy Bypass -File scripts\sync-to-nas.ps1
    # 或：... -Target '\\NAS\share\...\moviepilot-cloudstrmkit'
    ```
 
+   Linux / macOS（rsync）：
+
+   ```bash
+   # 方式一：本地或已挂载目录（SMB/NFS 挂载点、同机目录）
+   CLOUDSTRMKIT_DEPLOY_DIR=/path/to/plugins-src ./scripts/sync-to-nas.sh
+
+   # 方式二：SSH 远端（地址/端口/账号全部通过环境变量传入）
+   CLOUDSTRMKIT_DEPLOY_HOST=<NAS地址> \
+   CLOUDSTRMKIT_DEPLOY_PATH=/path/to/plugins-src \
+   CLOUDSTRMKIT_DEPLOY_PORT=<SSH端口> \
+   CLOUDSTRMKIT_DEPLOY_USER=<用户名> \
+   ./scripts/sync-to-nas.sh
+
+   # 加 -n 仅演练（dry-run），不写入任何文件
+   ```
+
 3. MP → 插件 → 插件市场 → 本地插件 → 安装/同步 CloudStrmKit
 4. 需要时在插件详情页点「重新加载」
 
+> **版本号规则**：仅改文档/脚本时无需升版本；改插件运行代码（`plugins.v3/cloudstrmkit/`）必须同时递增 `package.v3.json` 的 `version` 与 `__init__.py` 的 `plugin_version`，否则安装不生效。
+>
 > 部署副本随时可丢弃重建：删掉 NAS 目录后重新执行同步脚本即可，项目数据以本地 Git 仓库为准。
 
 ## 运行模式
