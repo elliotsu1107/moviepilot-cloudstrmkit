@@ -12,7 +12,7 @@
 
 ```
 qB 下载完成 → MoviePilot 整理并上传 115（本地保留做种）
-    → 插件监听整理完成事件，生成 .strm（内容为带签名的 302 地址）
+    → 插件监听整理完成事件，生成 .strm（内容为路径式签名 302 地址）
     → 调飞牛影视 API 刷新媒体库
     → 飞牛各端播放时请求插件 /play → 302 到 115 直链（NAS 只出 KB 级响应）
 ```
@@ -58,7 +58,7 @@ qB 下载完成 → MoviePilot 整理并上传 115（本地保留做种）
 
 | 模式 | `base_url` | 适用 | 说明 |
 |---|---|---|---|
-| A 公网直连（默认） | 公网域名（MP 反代入口） | 有公网 IPv4/IPv6 | 局域网/外网客户端直接请求，无需反代飞牛 |
+| A 公网直连（推荐，有公网时） | 公网域名（MP 反代入口） | 有公网 IPv4/IPv6 | 局域网/外网客户端直接请求，无需反代飞牛 |
 | B 无公网降级 | 内网 MP 地址 | 公网 IP 被回收 | STRM 写内网地址；局域网直连；外网经 FN ID 时由飞牛服务端在内网解析并 302（需实测确认） |
 
 注意：**FN Connect 不支持代理 MoviePilot 这类第三方/Docker 端口**，只代理飞牛已注册服务。因此无公网时不能靠 FN ID 直接反代 MP；模式 B 的原理是让解析发生在内网侧。若公网仅回收 IPv4 而保留 IPv6，优先继续用模式 A（AAAA 记录）。
@@ -74,7 +74,7 @@ qB 下载完成 → MoviePilot 整理并上传 115（本地保留做种）
 | 项 | 建议 |
 |---|---|
 | 宿主 STRM 根 | 独立媒体目录（如 `/path/to/strm`），不要放在 MP 的 `config` 目录内，也不要放在下载目录内 |
-| 容器内 STRM 根 | 固定 `/strm_test`（插件 `strm_root_local` 默认值） |
+| 容器内 STRM 根 | 插件 `strm_root_local` 默认 `/strm_test`；生产可配为独立挂载点（如 `/strm`），换目录时改挂载与配置即可 |
 | 飞牛媒体库 | 直接指向宿主 STRM 根 |
 | 目录层级 | 与 115 路径保持一致，不要多级嵌套过深（路径映射难维护） |
 
@@ -141,55 +141,103 @@ volumes:
 | `path_mappings` | 115 前缀 → 容器内根，每行一条 | `/movie => /strm/movie` |
 | `library_roots` | 对账用的 115 媒体库根路径 | `/movie/电影`、`/tv/电视剧` |
 
+### 常用可选配置
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `reconcile_cron` | `30 4 * * *` | 日常对账 Cron（`history` 模式） |
+| `reconcile_mode` | `history` | `history` 基于整理历史（快）/ `scan` 扫描 115 全库（慢） |
+| `scan_cron` | 空（关闭） | 定期一致性扫描 Cron（强制 `scan` 模式） |
+| `run_once` | `false` | 保存配置后立即执行一次一致性扫描并自动复位 |
+| `attachment_backfill_cron` | 空（关闭） | 附件补全定时任务 Cron |
+| `attachment_backfill_limit` | `50` | 附件补全单次处理条目数 |
+| `cache_ttl` | `7200` | 直链缓存秒数（自动受直链有效期约束） |
+| `qps` | `2.0` | 115 换链限频（每秒请求数） |
+| `cooldown_seconds` | `60` | 风控冷却秒数 |
+| `delete_sync` | `true` | 115 删除后同步删除本地 STRM（仅 `scan` 模式） |
+| `delete_sync_verify` | `true` | 删除前逐条确认 115 确实不存在（防误删） |
+| `delete_sync_batch_limit` | `20` | 单次自动删除上限，超过挂起等人工确认 |
+| `delete_sync_max_ratio` | `0.2` | 单次删除占索引比例上限，超过挂起 |
+| `notify_enabled` | `true` | 对账完成/播放失败/整理生成异常通知（带冷却去重） |
+| `reconcile_sync_attachments` | `false` | 对账时同步附属文件（首次全量建议关闭） |
+
 ### 对账策略（推荐）
 
 | 任务 | 配置 | 作用 |
 |---|---|---|
 | 日常对账 | `reconcile_mode=history` + `reconcile_cron`（如 `30 4 * * *`） | 秒级补漏（基于整理历史） |
 | 定期一致性扫描 | `scan_cron`（如 `30 3 * * 0` 每周日） | 全量扫描 115：补漏 + 清理 115 已删除的 STRM（带三重保护） |
+| 附件补全 | `attachment_backfill_cron`（如 `0 2 * * *`）+ `attachment_backfill_limit` | 每天分批补全本地缺失的 NFO/海报/字幕 |
 
-> `scan` 全量遍历较慢且请求量大，建议只在低峰期定期执行；批量删除会挂起等人工确认（`GET /delete/pending`）。
+> `scan` 全量遍历较慢且请求量大（目录列举 0.5 秒/次、失败即中止），建议只在低峰期定期执行；批量删除会挂起等人工确认（`GET /delete/pending`）。
+>
+> 删除同步三重保护：① 超过 `delete_sync_batch_limit` 条或 `delete_sync_max_ratio` 比例 → 转待确认；② `delete_sync_verify` 逐条确认 115 文件确实不存在；③ 查询异常立即中止并告警。
 
 ### 处理流程
 
 1. MoviePilot 整理完成 → `TransferComplete` 事件
-2. 插件过滤 115 存储与视频扩展 → 后台队列生成 `.strm`（内容为签名播放 URL）
+2. 插件过滤 115 存储与视频扩展 → 后台队列生成 `.strm`（路径式签名播放 URL：`{base_url}/api/v1/plugin/CloudStrmKit/play/{f}/{e}/{sig}`）
 3. 同步 115 同目录的 NFO/海报/字幕到本地（可配）
 4. 调用飞牛 `refresh_library_by_items` 刷新媒体库
-5. 播放器请求 `/play` → 插件用**请求方 UA**换取 115 直链 → 302
+5. 播放器请求 `/play/{f}/{e}/{sig}` → 验签 → 插件用**请求方 UA**换取 115 直链 → 302
 
 ### 插件接口
 
-| 接口 | 鉴权 | 说明 |
-|---|---|---|
-| `/play?f=&e=&sig=` | 签名 | 302 播放（GET/HEAD） |
-| `/play/logs` | bear | 播放日志 |
-| `/reconcile` | bear | 手动触发对账（`?paths=` 可按 115 路径前缀精准执行） |
-| `/reconcile/status` | bear | 对账状态与结果 |
-| `/delete/pending` | bear | 待确认删除列表（超过阈值挂起） |
-| `/delete/confirm` | bear | 确认删除挂起的 STRM |
-| `/delete/cancel` | bear | 取消删除（清空列表） |
-| `/rebuild` | bear | 全量重写 STRM（改 `base_url`/密钥后使用） |
-| `/rebuild/status` | bear | 全量重写状态 |
-| `/attachments/orphans` | bear | 扫描孤儿附属文件（只读） |
-| `/attachments/cleanup?paths=` | bear | 确认清理孤儿附属文件 |
-| `/diag/event-log` | bear | 最近整理事件载荷 |
-| `/diag/u115` | bear | 115 换链探针（UA 绑定验证） |
-| `/diag/u115-list` | bear | 115 目录列举诊断 |
-| `/diag/reconcile-source` | bear | 对账数据源诊断 |
-| `/diag/notify-test` | bear | 通知服务测试 |
-| `/diag/clear-events` | bear | 清空事件记录 |
+除 `/ping` 与 `/play` 外均需 MoviePilot Bearer token。
+
+| 方法 | 接口 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/ping` | 匿名 | 健康检查（返回版本与索引条数） |
+| GET/HEAD | `/play/{f}/{e}/{sig}` | 签名 | 302 播放（路径式，当前 STRM 使用形态） |
+| GET/HEAD | `/play?f=&e=&sig=` | 签名 | 302 播放（查询串形式，兼容旧 STRM） |
+| GET | `/stats` | bear | 索引统计 |
+| GET | `/play/logs` | bear | 最近播放日志（持久化，最多 200 条） |
+| POST | `/reconcile` | bear | 手动对账（`?paths=` 按 115 路径前缀精准执行，`?mode=history\|scan` 指定模式） |
+| GET | `/reconcile/status` | bear | 对账状态与最近结果 |
+| GET | `/reconcile/history` | bear | 最近 20 次对账结果（含明细） |
+| POST | `/rebuild` | bear | 全量重写 STRM（改 `base_url`/密钥后使用） |
+| GET | `/rebuild/status` | bear | 全量重写状态 |
+| GET | `/delete/pending` | bear | 待确认删除列表（超过阈值挂起） |
+| POST | `/delete/confirm` | bear | 确认删除挂起的 STRM |
+| POST | `/delete/cancel` | bear | 取消删除（清空列表） |
+| POST | `/attachments/backfill` | bear | 附件补全（`?limit=` 单次条目数，同步执行） |
+| GET | `/attachments/orphans` | bear | 扫描孤儿附属文件（只读） |
+| POST | `/attachments/cleanup` | bear | 确认清理孤儿附属文件（`?paths=` 逗号分隔） |
+| GET | `/diag/event-log` | bear | 最近整理事件载荷 |
+| POST | `/diag/backfill-pickcode` | bear | 回填索引中缺失的 pickcode |
+| GET | `/diag/migrate-path` | bear | 迁移索引 STRM 路径前缀（`?old=`/`?new=`，迁移后执行 `/rebuild`） |
+| GET | `/diag/u115` | bear | 115 换链探针（UA 绑定验证） |
+| GET | `/diag/u115-list` | bear | 115 目录列举诊断 |
+| GET | `/diag/reconcile-source` | bear | 对账数据源诊断 |
+| GET | `/diag/notify-test` | bear | 通知服务测试 |
+| POST | `/diag/clear-events` | bear | 清空事件记录 |
+
+### 数据文件
+
+位于 MoviePilot 插件数据目录（容器内 `/config/plugins/CloudStrmKit/`）：
+
+| 文件 | 内容 |
+|---|---|
+| `index.json` | STRM 索引（115 路径、pickcode、STRM 路径、附属文件记录） |
+| `pending_deletions.json` | 待确认删除列表（超过阈值挂起，等待人工确认） |
+| `last_reconcile.json` | 最近一次对账结果（含补漏/清理/刷新明细） |
+| `reconcile_history.json` | 最近 20 次对账结果 |
+| `play_logs.json` | 播放日志（最多 200 条，重启/重载保留） |
+| `diag_events.json` | 整理事件诊断记录（`/diag/event-log`） |
 
 ### 已知限制
 
 - **115 直链与 UA 绑定**：播放请求的 UA 必须原样用于换链（插件已自动处理）；更换播放器一般不影响
-- **直链有效期短**：直链缓存默认 20 分钟，过期自动重新换链；STRM 本身长期有效（默认 365 天）
+- **直链有效期短**：直链缓存默认 7200 秒（2 小时，且自动受直链有效期约束），过期自动重新换链；STRM 本身长期有效（默认 365 天）
 - **115 风控**：全库扫描属于高频操作，日常请用 `history` 对账模式；`scan` 模式仅用于兜底（较慢，建议定时执行）
-- **115 开放平台限速（实测）**：开放平台 API 换出的直链下载速度约 1MB/s（新旧方案一致，多连接不叠加），4K 高码率片源会卡顿；1080p 片源可流畅。115 官方客户端走独立通道不受此限。
+- **115 开放平台限速（实测）**：开放平台 API 换出的直链下载速度约 1MB/s（新旧方案一致，多连接不叠加），4K 高码率片源会卡顿；1080p 片源可流畅。115 官方客户端走独立通道不受此限。这是 115 政策限制，插件侧无法解决。
+- **115 网页版渠道对大文件不可行**：网页版下载对 >1GB 文件要求使用 115 客户端，故 web 渠道（cookie 换链）不适用于本场景
+- **飞牛 Web 端播放可能走服务端代理**：部分场景下飞牛 Web 端不直连 302，会走 MediaServer 服务端代理，属飞牛侧行为
 - **删除同步仅 `scan` 模式生效**：`history` 模式只补漏不删除；批量删除默认挂起等待人工确认
 - **飞牛刷新需管理员账号**：非管理员实例会刷新失败
 - **路径映射必须覆盖媒体库根**：未映射的 115 路径会被跳过并记录警告
 - **首次全量建立索引依赖整理历史**：若历史缺失，需用 `scan` 模式（较慢）
+- **附件补全分批执行**：大索引需按 `attachment_backfill_limit` 分多天补完，已跳过已有附件的条目
 
 ### 故障排查
 
@@ -201,6 +249,8 @@ volumes:
 | 播放 503 | 115 限频 | 等待冷却或降低 `qps` |
 | 飞牛不刷新 | 实例名错误 / 非管理员 | 检查 `fnos_instance` 与飞牛账号 |
 | 对账很慢 | 用了 `scan` 模式 | 改用 `history` 模式 |
+| 附件长期缺失 | 补全未跑或限额用完 | 手动 `POST /attachments/backfill?limit=200` 或等定时任务 |
+| 迁移目录后播放 404 | 索引里仍是旧 STRM 路径 | 先 `GET /diag/migrate-path` 迁移，再 `POST /rebuild` |
 
 ## 许可证
 
@@ -219,4 +269,7 @@ volumes:
 
 ## 状态
 
-v0.5.4：核心链路已完成并通过真机验证——整理完成 → 生成 STRM → 飞牛刷新 → 302 播放（内网、外网、安卓客户端播放与拖动进度条均正常，MP 重启后自动恢复）。剩余：无公网降级模式验证与验收清单收尾。
+v0.10.23：核心链路已在生产稳定运行——整理完成 → 生成 STRM（路径式签名 URL）→ 飞牛刷新 → 播放 302 直链。事件驱动 + 定时对账（`history` 补漏 / `scan` 一致性扫描）+ 附件补全 + 删除三重保护 + 通知 + 详情页可视化均已上线。
+
+- 已验证：内网/外网/安卓客户端播放与拖动进度条、MP 重启恢复、签名/过期/篡改拒绝、UA 绑定、对账补漏、改名/改分类清理、孤儿附件清理。
+- 剩余限制：无公网降级模式（模式 B）未实测；4K 高码率受 115 开放平台 ~1MB/s 限速（115 政策限制，插件侧无解）。

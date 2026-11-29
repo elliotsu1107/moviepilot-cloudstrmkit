@@ -1,9 +1,9 @@
 <!-- 实例化为 docs/SPEC.md -->
 # CloudStrmKit 技术规格（SPEC）
 
-> 更新日期：2026-11-01
-> 对应版本：v0.1.0
-> 状态：草稿（待主人确认）
+> 更新日期：2026-11-29
+> 对应版本：v0.10.23
+> 状态：已上线（生产稳定运行，维护中）
 > 依赖需求：`docs/PRD.md`
 
 ---
@@ -47,16 +47,17 @@
 
 ```
 plugins.v3/cloudstrmkit/
-├── __init__.py        # 插件入口：生命周期、配置、事件、API、定时服务、配置页
+├── __init__.py        # 插件入口：生命周期、配置、事件、API、定时服务、配置页/详情页
 ├── config.py          # Pydantic 配置模型、默认值、校验
-├── constants.py       # 常量（路由、默认值、事件键）
 ├── index.py           # STRM 索引：加载/保存/增删改查/锁
 ├── strm.py            # 路径映射、STRM 内容生成、原子写入/删除
-├── redirect.py        # /play 实现：验签、UA 换链、缓存、限频、锁、302 响应
+├── redirect.py        # /play 实现：验签、UA 换链、缓存、限频、锁、302 响应、播放日志
 ├── u115.py            # 115 直链换取（宿主 token + 直连 API + 请求方 UA 绑定）与 pickcode 查询
-├── attachments.py     # 刮削附属文件同步（115 → 本地 NFO/海报/字幕）
+├── attachments.py     # 刮削附属文件同步（115 → 本地 NFO/海报/字幕）+ 补全/孤儿清理
 ├── fnos.py            # 飞牛刷新封装（去抖合并、路径映射、降级）
-├── reconcile.py       # 对账：115 目录遍历、差异计算、执行
+├── reconcile.py       # 对账：history/scan 两种模式、删除同步、待确认、历史持久化
+├── diagnostics.py     # 诊断：整理事件记录
+├── notifier.py        # 通知：对接宿主通知服务，冷却去重，未配置静默降级
 └── pyproject.toml     # 插件元数据（无第三方依赖）
 ```
 
@@ -113,15 +114,29 @@ TransferComplete ──> strm.py（映射+写文件） ──> index.py（落库
 - 写入：`tmp` 文件 + `os.replace` 原子替换；进程内 `threading.RLock` 串行化。
 - 启动时加载；损坏时备份为 `index.json.bak` 并重建（对账可恢复）。
 
-### 3.2 直链缓存（内存）
+### 3.2 数据文件清单
+
+均位于 `get_data_path()`（容器内 `/config/plugins/CloudStrmKit/`）：
+
+| 文件 | 内容 | 保留策略 |
+|---|---|---|
+| `index.json` | STRM 索引主数据 | 原子写，长期 |
+| `pending_deletions.json` | 待确认删除列表 | 确认/取消后清空 |
+| `last_reconcile.json` | 最近一次对账结果（含补漏/清理/刷新明细） | 覆盖写 |
+| `reconcile_history.json` | 对账历史 | 最近 20 次 |
+| `play_logs.json` | 播放日志 | 最近 200 条，重启/重载保留 |
+| `diag_events.json` | 整理事件诊断记录 | 最近若干条，可手动清空 |
+
+### 3.3 直链缓存（内存）
 
 ```python
 key = (pickcode, ua_hash)     # ua_hash = sha1(UA)[:16]
 value = {"url": ..., "expire_at": monotonic+ttl, "fetched_at": ...}
 ```
 
-- TTL 默认 1200 秒，可配；上限 2048 条 LRU。
-- 同一 key 换链使用 `threading.Lock` 去重（并发合并）。
+- TTL 默认 7200 秒，可配；上限 1024 条 LRU。
+- 同一 key 命中缓存直接返回；未命中时经全局 QPS 限频后换链（失败重试一次）。
+- 缓存 TTL 取配置值与直链 URL 内过期时间中较近者，避免拿到已失效直链。
 
 ---
 
@@ -133,20 +148,20 @@ value = {"url": ..., "expire_at": monotonic+ttl, "fetched_at": ...}
 
 | 字段 | 值 |
 |---|---|
-| `plugin_name` | 飞牛STRM302 |
-| `plugin_id` / 目录 | `cloudstrmkit` |
-| `plugin_version` | 与 `version.py` 同步 |
+| `plugin_name` | 云盘STRM工具箱 |
+| `plugin_id` / 目录 | `CloudStrmKit` / `cloudstrmkit` |
+| `plugin_version` | 与 `package.v3.json` 的 `version` 保持一致（当前 0.10.23） |
 | `plugin_config_prefix` | `cloudstrmkit_` |
 | `auth_level` | 1 |
 | `plugin_order` | 99 |
 
 生命周期：
 
-- `init_plugin(config)`：加载配置 → 初始化索引 → 注册事件处理器与定时任务（宿主根据 `get_service` 管理）→ 构建飞牛刷新队列。
+- `init_plugin(config)`：加载配置 → 初始化索引/诊断/115 客户端/播放服务/对账器/通知器 → 注册事件处理器 → 由宿主按 `get_service` 注册定时任务。
 - `get_state()`：返回配置中的 `enabled`。
-- `get_api()`：返回 `/play`（匿名 GET/HEAD）、`/stats`、`/resync`、`/clear_cache`（bear）。
-- `get_service()`：返回对账任务（cron）与去抖刷新任务（interval）。
-- `stop_service()`/`close()`：停止线程、保存索引、清理路由由宿主处理。
+- `get_api()`：注册 24 条路由（`/play` 匿名签名；其余 bear），完整清单见 4.11。
+- `get_service()`：返回 3 个 cron 任务——日常对账、定期一致性扫描、附件补全；`trigger` 必须是 `CronTrigger.from_crontab()` 对象（字符串会注册失败，v0.10.4 修复）。
+- `stop_service()`/`close()`：停止线程、保存索引；注意停止时会写回内存索引，迁移/修改索引必须走插件内部接口，避免旧实例回写覆盖。
 
 ⚠️ 宿主事件处理器为 async；处理体必须 `run_in_threadpool`/专用队列执行，禁止阻塞事件循环。
 
@@ -154,25 +169,26 @@ value = {"url": ..., "expire_at": monotonic+ttl, "fetched_at": ...}
 
 ```python
 @eventmanager.register(EventType.TransferComplete)
-async def on_transfer_complete(event) -> None:
-    data = event.event_data            # TransferResultContractData
-    info = data.transferinfo           # TransferInfo
-    if not info or not info.success:
+async def on_transfer_complete(self, event) -> None:
+    fields = extract_transfer_fields(event.event_data)   # dict/对象双兼容
+    self._diag.record(fields)                            # 诊断留痕
+    if not self._config.enabled:
         return
-    target = info.target_item          # FileItem（含 storage/path）
-    if target.storage != config.source_storage:
+    task = self._build_task(fields)                      # 过滤存储/视频扩展
+    if task is None:
         return
-    files = [p for p in (info.file_list_new or []) if is_video(p)]
-    queue.submit(files, info)          # 交给后台单线程队列
+    self._queue.put_nowait(task)                         # 有界队列（maxsize=2000）
 ```
 
-后台队列执行：
+后台单线程队列执行：
 
 1. 逐文件路径映射 → `strm_path`
-2. 取 `pickcode`：优先 `info.target_item.pickcode`；缺失则 `u115.get_pickcode(path)`（走 `U115Pan.get_item`）
+2. 取 `pickcode`：优先事件 `target_item.pickcode`；缺失则 `u115.get_pickcode(path)`（走 `U115Pan`）
 3. 写 STRM（原子）
 4. 写索引
 5. 合并到飞牛刷新批次（去抖 3 秒）
+
+> 存储匹配：`source_storage` 名称精确匹配，或存储值含 `115` / 为 `u115`、`115网盘`（兼容类型与名称两种事件载荷）。
 
 ### 4.3 路径映射与双路径（`strm.py`）
 
@@ -194,32 +210,33 @@ async def on_transfer_complete(event) -> None:
 ### 4.4 STRM 内容与签名（`strm.py`）
 
 ```
-{base_url}/api/v1/plugin/cloudstrmkit/play?f={id}&e={expire_ts}&sig={hmac}
-hmac = HMAC_SHA256(secret, f"{id}:{expire_ts}")[:32]
+{base_url}/api/v1/plugin/CloudStrmKit/play/{id}/{e}/{sig}
+hmac = HMAC_SHA256(secret, f"{id}:{e}")[:32]
 ```
 
-- `e` 默认 30 天有效期（播放器会长期持有 URL）；签名密钥 32 字节随机，配置页可重置（重置后旧 STRM 需重生成，提供"全量重写"按钮）。
-- `base_url` 为 MP 公网地址（如 `https://media.example.com`），必须不含尾部斜杠。
+- 采用**路径式 URL**（无查询串）：媒体服务器对带查询串的 STRM 可能走服务端代理而非直连，路径式与旧方案形态对齐。旧查询串路由 `/play?f=&e=&sig=` 保留兼容。
+- `e` 默认 365 天有效期（播放器会长期持有 URL）；签名密钥 32 位随机，配置页可重置（重置后需「全量重写」）。
+- `base_url` 为播放器可访问的 MP 地址（如内网直连或公网反代入口），必须不含尾部斜杠。
 
 ### 4.5 302 服务（`redirect.py`）
 
 ```
-GET/HEAD /api/v1/plugin/<id>/play?f=&e=&sig=
-  1. 验签、验过期 → 403
+GET/HEAD /api/v1/plugin/CloudStrmKit/play/{f}/{e}/{sig}   # 路径式（当前 STRM 形态）
+GET/HEAD /api/v1/plugin/CloudStrmKit/play?f=&e=&sig=      # 查询串（兼容旧 STRM）
+  1. 校验参数 → 400；验签、验过期 → 403
   2. 查索引 → 无 → 404（写日志）
   3. 缓存命中（键 = pickcode + UA）→ 302
   4. 换链：u115.get_download_url(pickcode, ua=request.headers["user-agent"])
      - 直连 proapi.115.com，显式禁用环境代理
      - 直链与换链 UA 绑定（V1 实测），因此必须原样使用请求方 UA
-  5. 失败分类：401/403 授权失效 → 502 + 告警；429/风控 → 503 + 冷却
-  6. 302 + Content-Disposition
+  5. 失败分类：401/403 授权失效 → 502 + 告警；429/风控 → 503 + 冷却（Retry-After）
+  6. 302：Location 为 115 直链；Content-Type: text/html；Cache-Control: no-store
 ```
 
-> 实测：直链绑定换链 UA（同 UA 206、异 UA 403）；因此 302 后客户端会沿用同一 UA 请求 115 CDN，能正常播放。
-
-- 限频：全局 `threading.Semaphore` + 令牌桶（默认 2 QPS）。
-- 冷却：风控触发后 `cooldown_seconds`（默认 60s）内直接 503，避免放大风控。
-- 日志：`deque(maxlen=200)` 内存环形缓冲，插件页面读最近 50 条。
+- **不加 `Content-Disposition: attachment`**：会被播放器/媒体服务器判定为下载而走服务端中转（v0.10.19 对齐旧方案结论）。
+- 限频：全局串行限频（默认 2 QPS，生产可调）；同一 `(pickcode, UA)` 缓存命中直接复用。
+- 缓存：默认 TTL 7200 秒，实际取配置 TTL 与直链 URL 内过期时间中较近者；换链失败自动重试一次。
+- 日志：`deque(maxlen=200)` + `play_logs.json` 持久化；同一片同一 IP 24 小时内只记一条，去重键无条件清理过期项。
 
 ### 4.6 飞牛刷新（`fnos.py`）
 
@@ -238,22 +255,23 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 
 ### 4.7 对账（`reconcile.py`）
 
-- 触发：cron（默认 `30 4 * * *`）+ 手动按钮。
-- 遍历：`U115Pan.list` 递归配置的媒体库根（限速、分批、跳过 `#recycle` 等回收站）。
-- 差异：以 `pan_path` 为键比对索引；新增/删除/大小或 mtime 变化分别处理。
-- 删除同步：默认开启；删除 STRM 后清理索引。
-- 并发保护：与事件处理共用索引锁；对同一文件加路径级锁，避免边写边删。
-- 报告：`对账完成：新增 N / 更新 N / 删除 N / 失败 N`，并记录到日志。
+- 触发：
+  - 日常对账：`reconcile_cron`（默认 `30 4 * * *`），按 `reconcile_mode`（默认 `history`）执行；
+  - 定期一致性扫描：`scan_cron`（默认关闭），强制 `scan` 模式；
+  - 手动：`POST /reconcile?paths=&mode=` 或 `run_once` 保存配置后触发一次。
+- 两种模式：
+  - `history`（快）：从 MoviePilot 整理历史（`app.sdk.queries`）读取 115 目标路径，按 `pan_path` 补漏；不删除。
+  - `scan`（慢）：`U115Pan.list` 递归配置的媒体库根（跳过回收站），全量比对；补漏 + 清理孤儿 + 删除同步。目录列举 0.5 秒/次节流，列举失败即中止剩余根目录（防 115 风控 770004）。
+- 差异处理：以 `pan_path` 为键比对索引；新增/删除/大小或 mtime 变化分别处理；新补漏条目恢复附件同步（单次限额）。
+- 删除同步（仅 `scan`）：`delete_sync` 默认开启，三重保护见 PRD F4；批量候选超阈值转 `pending_deletions.json` 挂起。
+- 结果：`last_reconcile.json` 持久化最近结果（含补漏/清理/刷新明细），`reconcile_history.json` 保留最近 20 次。
+- 并发保护：与事件处理共用索引锁；运行中互斥（`running` 标记），手动触发时若已在运行直接返回。
 
-### 4.8 配置页（`get_form`）
+### 4.8 配置页与详情页
 
-Vuetify 表单分三组：
+`get_form`：Vuetify 折叠面板分组——概述、基础、路径、播放（302 与安全）、附属文件、对账。存储名与飞牛实例优先用下拉（读取宿主配置），无候选时退回文本框。
 
-1. **基础**：启用开关、115 存储名、飞牛实例名、基础地址、签名密钥（只读+重置按钮）
-2. **STRM**：STRM 根目录、路径映射（多行文本）、视频扩展、最小大小、媒体类型、媒体库根路径
-3. **高级**：直链缓存 TTL、换链 QPS、冷却时间、对账 cron、删除同步开关、调试日志
-
-`get_page`：展示最近 50 条播放日志 + 索引统计 + 手动操作按钮。
+`get_page`：统计卡片（索引/附属/pickcode/对账模式）、对账状态与最近明细、最近播放/最近生成（20 条滚动）、操作接口提示。
 
 ### 4.9 刮削附属文件同步（`attachments.py`）
 
@@ -268,32 +286,65 @@ Vuetify 表单分三组：
    - 文件名以该视频文件主名开头（覆盖 MP 的 `<视频名>.nfo`、`<视频名>-poster.jpg`、`<视频名>.zh-CN.srt` 等）
 3. 过滤：大小 > `attachment_max_mb`（默认 10MB）跳过；隐藏文件/临时文件（`.tmp`、`*.part`）跳过。
 4. 冲突策略：`skip`（默认，本地已存在则跳过）/ `overwrite`（对比 115 mtime 后覆盖）。
-5. 复制后写入索引 `attachments`（或 `dir_attachments`），标记 `source=plugin`。
+5. 复制后写入索引 `attachments`（或目录级 `dir_attachments`），标记 `source=plugin`。
 
 **删除规则**：
 
 - 视频从 115 删除 → 删除该条目的 STRM + 索引中 `source=plugin` 的附属文件；不删除未记录文件。
 - 对账时附属文件在 115 已不存在 → 删除本地记录过的副本并移除索引。
 
+**附件补全（backfill）**：
+
+- 遍历索引，本地缺少相关附件的条目从 115 补同步；已有附件的条目跳过。
+- 手动 `POST /attachments/backfill?limit=N`：同步执行，单次上限 200，默认 20，条目间隔 0.2 秒节流。
+- 定时任务 `attachment_backfill_cron`：每次处理 `attachment_backfill_limit` 条（默认 50）。
+- 大索引需分多天补齐；补全失败不阻塞播放主链路。
+
 **限频与性能**：
 
 - 附属文件下载与直链换链共用全局限频（默认 2 QPS），小文件下载不提高并发。
 - 同一目录的附属文件只同步一次（目录级去重），一季剧集不会重复拉取 `tvshow.nfo`/`poster.jpg`。
-- 同步失败不阻塞 STRM 生成：STRM 先生效，附属文件在下次对账重试。
+- 同步失败不阻塞 STRM 生成：STRM 先生效，附属文件在下次补全/对账重试。
+- `scan` 模式默认跳过附件同步（`reconcile_sync_attachments` 可单独开启），避免全量扫描时下载风暴。
 
-**飞牛侧兼容性（待真机验证）**：
+**飞牛侧兼容性**：
 
-- 飞牛读取本地 NFO 的命名兼容性：MP 产物为 `<视频名>.nfo`、`tvshow.nfo`、`season.nfo`，图片为 `<视频名>-poster.jpg` / `poster.jpg` 等，需实测飞牛是否全部识别；若不识别，SPEC 预留"文件名归一化"开关（如统一改名为 `poster.jpg`/`fanart.jpg`）。
+- 飞牛读取本地 NFO 的命名兼容性随生产运行验证；如个别命名不识别，可用孤儿清理 + 重新同步处理。
 
-### 4.10 运维 API
+### 4.10 通知（`notifier.py`）
+
+- 对接宿主通知服务，调用模块类 `post_message`（由模块按配置分发到实例）。
+- 事件：对账完成（有变化）、播放失败（502/503）、整理生成异常；同类告警按 `dedupe_key` + 冷却去重。
+- `notify_enabled` 关闭或宿主未配置渠道时静默降级；`/diag/notify-test` 返回服务列表与错误详情。
+
+### 4.11 运维 API
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET/HEAD | `/play` | 匿名 + 签名 | 302 播放 |
-| GET | `/stats` | bear | 索引条数、缓存命中率、最近错误 |
-| POST | `/resync` | bear | 立即全量对账 |
-| POST | `/rewrite_strm` | bear | 按当前 base_url/密钥全量重写 STRM |
-| POST | `/clear_cache` | bear | 清空直链缓存 |
+| GET | `/ping` | 匿名 | 健康检查（版本、启用状态、索引条数） |
+| GET/HEAD | `/play/{f}/{e}/{sig}` | 匿名 + 签名 | 302 播放（路径式） |
+| GET/HEAD | `/play?f=&e=&sig=` | 匿名 + 签名 | 302 播放（查询串兼容） |
+| GET | `/stats` | bear | 索引统计 |
+| GET | `/play/logs` | bear | 最近播放日志 |
+| POST | `/reconcile` | bear | 手动对账（`paths`/`mode`） |
+| GET | `/reconcile/status` | bear | 对账状态与最近结果 |
+| GET | `/reconcile/history` | bear | 最近对账历史（最多 20 条） |
+| POST | `/rebuild` | bear | 全量重写 STRM |
+| GET | `/rebuild/status` | bear | 全量重写状态 |
+| GET | `/delete/pending` | bear | 待确认删除列表 |
+| POST | `/delete/confirm` | bear | 确认删除挂起项 |
+| POST | `/delete/cancel` | bear | 取消删除 |
+| POST | `/attachments/backfill` | bear | 附件补全（`limit`） |
+| GET | `/attachments/orphans` | bear | 孤儿附属文件扫描（只读） |
+| POST | `/attachments/cleanup` | bear | 确认清理孤儿附属文件（`paths`） |
+| GET | `/diag/event-log` | bear | 最近整理事件载荷 |
+| POST | `/diag/backfill-pickcode` | bear | 回填缺失 pickcode |
+| GET | `/diag/migrate-path` | bear | 迁移索引路径前缀（`old`/`new`） |
+| GET | `/diag/u115` | bear | 115 换链探针 |
+| GET | `/diag/u115-list` | bear | 115 目录列举诊断 |
+| GET | `/diag/reconcile-source` | bear | 对账数据源诊断 |
+| GET | `/diag/notify-test` | bear | 通知服务测试 |
+| POST | `/diag/clear-events` | bear | 清空事件记录 |
 
 ---
 
@@ -302,26 +353,38 @@ Vuetify 表单分三组：
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `enabled` | bool | false | 插件总开关 |
-| `source_storage` | string | `u115` | 目标存储类型 |
+| `source_storage` | string | `115网盘` | MoviePilot 中 115 存储名称 |
 | `fnos_instance` | string | 空 | MoviePilot 中飞牛媒体服务器实例名 |
-| `base_url` | string | 空 | MP 对外地址（公网域名，无尾斜杠） |
+| `base_url` | string | 空 | 播放器可访问的 MP 地址（无尾斜杠） |
 | `strm_root_local` | string | `/strm_test` | 容器内 STRM 根目录（写入用） |
 | `strm_root_fnos` | string | 空 | 飞牛视角 STRM 根目录（刷新用，NAS 宿主路径） |
 | `path_mappings` | text | 空 | `115前缀 => 容器内根`，每行一条 |
 | `video_exts` | string | `mkv,mp4,ts,m2ts,avi,mov,wmv` | 视频扩展名 |
-| `min_size_mb` | int | 100 | 最小文件大小 |
+| `min_size_mb` | int | 100 | 最小文件大小（MB） |
 | `media_types` | list | `movie,tv` | 处理类型 |
 | `library_roots` | text | 空 | 对账用的 115 媒体库根路径，每行一个 |
-| `cache_ttl` | int | 1200 | 直链缓存秒数 |
-| `qps` | float | 2.0 | 换链限频 |
-| `cooldown_seconds` | int | 60 | 风控冷却 |
-| `reconcile_cron` | string | `30 4 * * *` | 对账计划 |
+| `cache_ttl` | int | 7200 | 直链缓存秒数（自动受直链有效期约束） |
+| `qps` | float | 2.0 | 115 换链限频（每秒请求数） |
+| `cooldown_seconds` | int | 60 | 风控冷却秒数 |
+| `secret` | string | 空（自动生成） | STRM 签名密钥 |
 | `copy_exts` | string | `nfo,jpg,jpeg,png,webp,srt,ass,ssa,sub` | 附属文件扩展名白名单 |
-| `attachment_max_mb` | int | 10 | 附属文件大小上限 |
+| `attachment_max_mb` | int | 10 | 附属文件大小上限（MB） |
 | `attachment_conflict` | string | `skip` | 附属文件冲突策略：skip/overwrite |
-| `delete_sync` | bool | true | 删除同步 |
+| `attachment_backfill_limit` | int | 50 | 附件补全单次处理条目数 |
+| `attachment_backfill_cron` | string | 空（关闭） | 附件补全定时 Cron |
+| `reconcile_cron` | string | `30 4 * * *` | 日常对账 Cron |
+| `reconcile_mode` | string | `history` | 对账模式：history（快）/ scan（慢） |
+| `scan_cron` | string | 空（关闭） | 定期一致性扫描 Cron（强制 scan） |
+| `run_once` | bool | false | 保存后立即执行一次一致性扫描并自动复位 |
+| `reconcile_sync_attachments` | bool | false | 对账时同步附属文件 |
+| `delete_sync` | bool | true | 115 删除后同步删除本地 STRM（仅 scan） |
+| `delete_sync_verify` | bool | true | 删除前逐条确认 115 文件确实不存在 |
+| `delete_sync_batch_limit` | int | 20 | 单次自动删除上限，超过挂起等确认 |
+| `delete_sync_max_ratio` | float | 0.2 | 单次删除占索引比例上限（0–1） |
+| `notify_enabled` | bool | true | 对账完成/播放失败/生成异常通知 |
 | `debug` | bool | false | 调试日志 |
-| `secret` | string | 随机生成 | 签名密钥 |
+
+> `web_channel_enabled` / `web_cookie`：配置模型中存在但当前版本未接入换链逻辑（预留）。115 网页版对大文件（>1GB）要求客户端下载，cookie 换链无法覆盖大文件播放，暂不启用。
 
 ---
 
@@ -329,9 +392,9 @@ Vuetify 表单分三组：
 
 1. **插件目录**：开发期用 `PLUGIN_LOCAL_REPO_PATHS` 挂载本地仓库（目录结构 `plugins.v3/cloudstrmkit/`），MP 自动发现热加载。
 2. **容器挂载**（必须）：
-   - 宿主 STRM 目录 → 容器内固定路径，推荐容器内统一为 `/strm_test`（插件 `strm_root_local` 默认即此）
-     示例：`- /path/to/strm:/strm_test`
-   - 插件数据目录（默认在 MP 的 `config/plugin_data`）
+   - 宿主 STRM 目录 → 容器内挂载点，插件 `strm_root_local` 默认 `/strm_test`；生产按实际挂载配置（如 `/strm`）
+     示例：`- /path/to/strm:/strm`
+   - 插件数据目录（默认在 MP 的 `config/plugins/<插件名>/`）
 3. **路径对照**：`strm_root_fnos` 填宿主/飞牛视角路径（如 `/path/to/strm`），用于飞牛刷新时传 `target_path`；容器内路径由插件用 `strm_root_local` 换算。
 4. **MP 容器端口**：复用 3001 + 现有 Lucky 反代域名；无需新增端口。
 5. **飞牛侧**：媒体库指向宿主 STRM 目录；0.9.1+；用管理员账号配置到 MoviePilot。
@@ -342,7 +405,7 @@ Vuetify 表单分三组：
 
 | 模式 | `base_url` | 可达路径 | 前提 |
 |---|---|---|---|
-| A 公网直连（默认） | 公网域名（MP 反代入口） | 局域网/外网客户端直接请求 | 有公网入口（IPv4/IPv6 + Lucky 反代） |
+| A 公网直连（推荐，有公网时） | 公网域名（MP 反代入口） | 局域网/外网客户端直接请求 | 有公网入口（IPv4/IPv6 + Lucky 反代） |
 | B 内网地址（无公网降级） | 内网 MP 地址（如 `http://<NAS内网IP>:3001`） | 局域网直连；外网经 FN ID 中继时由飞牛服务端在内网解析并 302 | 飞牛服务端会解析 STRM 内网 URL（需实测 V3） |
 
 - 模式切换：改 `base_url` + 执行「全量重写 STRM」即可，无需重新整理。
@@ -361,7 +424,11 @@ Vuetify 表单分三组：
 | MP 异步事件阻塞 | 整个宿主卡顿 | 事件只入队，重活在后台线程 |
 | 索引并发写损坏 | 数据不一致 | 原子写 + 锁 + 启动校验 + 对账重建 |
 | 飞牛版本升级改接口 | 刷新/播放异常 | 聚焦标准 STRM 302（官方能力），不依赖私有播放接口 |
-| 115 风控 | 播放失败 | 缓存、2QPS、冷却、错误分类 |
+| 115 风控 | 播放失败 | 缓存、QPS 限频、冷却、错误分类 |
+| 115 全量扫描触发风控（770004，冷却 1 小时） | 对账/扫描失败 | `scan` 0.5 秒/目录节流、失败即中止、`scan` 跳过附件同步、每周低峰执行 |
+| 删除同步误删 | 丢失可用 STRM | 三重保护：批量阈值/比例挂起、逐条确认 115 不存在、异常中止；待确认列表人工复核 |
+| 115 开放平台限速（约 1MB/s） | 4K 高码率卡顿 | 政策限制，插件侧无解；建议 1080p 或 115 官方客户端 |
+| 飞牛 Web 端走服务端代理 | Web 端播放不经 302 | 飞牛侧行为；以客户端播放为主 |
 | 公网 IP 被运营商回收 | STRM 内公网地址不可达 | 切到模式 B（内网地址 + 飞牛服务端解析）；或改用 IPv6/穿透；插件支持改 `base_url` 后全量重写 |
 
 ---

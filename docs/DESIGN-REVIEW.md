@@ -1,9 +1,9 @@
 <!-- 实例化为 docs/DESIGN-REVIEW.md -->
 # 设计完备性审查（DESIGN-REVIEW）
 
-> 更新日期：2026-11-01
-> 对应版本：v0.1.0
-> 状态：待开工前确认
+> 更新日期：2026-11-29（v0.10.x 增补见第十节）
+> 对应版本：v0.10.23
+> 状态：已上线（预研结论保留原文，实现期修正与新增规则见第十节）
 > 目的：开工前把"会导致返工"的点全部前置解决；本文结论合并进 `docs/SPEC.md` 与 `docs/PRD.md`。
 
 ---
@@ -41,14 +41,15 @@ moviepilot-cloudstrmkit/
 │   └── cloudstrmkit/
 │       ├── __init__.py          # 插件入口（_PluginBase 子类）
 │       ├── config.py            # 配置模型
-│       ├── constants.py
 │       ├── index.py             # STRM 索引
 │       ├── strm.py              # 路径映射/生成/签名
-│       ├── redirect.py          # 302 服务
+│       ├── redirect.py          # 302 服务与播放日志
 │       ├── u115.py              # 115 换链封装
-│       ├── attachments.py       # 附属文件同步
+│       ├── attachments.py       # 附属文件同步与补全
 │       ├── fnos.py              # 飞牛刷新
-│       ├── reconcile.py         # 对账
+│       ├── reconcile.py         # 对账（history/scan）
+│       ├── diagnostics.py       # 整理事件诊断
+│       ├── notifier.py          # 通知
 │       └── pyproject.toml       # 依赖声明（可为空依赖）
 ├── docs/
 └── README.md
@@ -79,7 +80,7 @@ moviepilot-cloudstrmkit/
    `PLUGIN_LOCAL_REPO_PATHS=/plugins-src`（示例），`DEV=true`（热加载/调试模式）
 2. MP 插件市场 → 本地插件 → 安装 CloudStrmKit
 3. 改代码后：插件详情页"重新加载"或市场"同步本地插件"（local_sync）
-4. 验证路径：插件出现在已安装列表、`/api/v1/plugin/cloudstrmkit/...` 路由可访问
+4. 验证路径：插件出现在已安装列表、`/api/v1/plugin/CloudStrmKit/...` 路由可访问
 
 > Day 0 必须先跑通这一步，再写业务逻辑，避免"代码写完但装不进去"。
 
@@ -191,3 +192,34 @@ moviepilot-cloudstrmkit/
 - 插件自定义 Vue 前端页
 - 飞牛 8005 Emby 兼容端点适配
 - 多用户权限
+
+---
+
+## 十、v0.10.x 实现期增补（2026-11-29 补充）
+
+> 本节记录开发/生产期推翻或补充的预研假设，以及新增边界规则；原文其余内容保持开工时记录。
+
+### 10.1 预研假设的修正
+
+| 原假设 | 实际结论 | 版本 |
+|---|---|---|
+| P7：复用宿主 `U115Pan._request_api` 换链 | 宿主链路受容器 `HTTP_PROXY` 影响返回空，改为插件内 `urllib` 直连开放平台并显式禁用代理 | v0.1.2 / V1 |
+| STRM 用查询串 URL 即可 | 媒体服务器对带查询串的 STRM 可能走服务端代理，改为**路径式** `/play/{f}/{e}/{sig}`，旧路由保留兼容 | v0.10.20 |
+| 302 带 `Content-Disposition` 给出文件名 | 会被判定为下载而走服务端中转，改为纯 302 + `text/html` + `no-store` | v0.10.19 / v0.10.20 |
+| 直链缓存 TTL 固定 20 分钟 | 与 115 直链实际有效期对齐（取较近者），默认 7200 秒 | v0.10.2 |
+| 定时任务可用 cron 字符串 | v3 调度器要求 `CronTrigger.from_crontab()` 对象 | v0.10.4 |
+| 对账只需一种全量扫描 | 拆为 `history`（日常快）与 `scan`（定期兜底），双 Cron 独立配置 | v0.10.1 |
+
+### 10.2 新增边界规则
+
+| # | 场景 | 规则 |
+|---|---|---|
+| R18 | 播放 URL 形态 | STRM 内容固定为路径式 `/play/{id}/{e}/{sig}`，不带查询串；旧查询串路由仅兼容存量 STRM |
+| R19 | 302 响应头 | 仅 `Location` + `Content-Type: text/html` + `Cache-Control: no-store`；禁止 `Content-Disposition: attachment` |
+| R20 | 播放日志 | 持久化 `play_logs.json`（200 条上限）；同一片同一 IP 24 小时内只记一条；去重键无条件清理过期项 |
+| R21 | `scan` 节流 | 目录列举 0.5 秒/次；任一目录列举失败立即中止剩余根目录；`scan` 模式默认跳过附件同步（防 115 风控 770004） |
+| R22 | 删除同步保护 | 候选超 `delete_sync_batch_limit` 或 `delete_sync_max_ratio` → 挂起待确认；逐条确认 115 不存在；查询异常立即中止并告警 |
+| R23 | 附件补全 | 分批执行（手动单次 ≤200、默认 20；定时每次 `attachment_backfill_limit`），条目间节流；已有附件跳过 |
+| R24 | 索引迁移/回填 | 只能走插件内部接口（`/diag/migrate-path`、`/diag/backfill-pickcode`），禁止直接改 JSON——旧实例 `stop_service` 会写回内存索引覆盖外部修改 |
+| R25 | web 渠道 | 配置模型保留 `web_channel_enabled`/`web_cookie` 但未接入换链；115 网页版对 >1GB 文件要求客户端下载，大文件播放不可用 |
+| R26 | 全量重写 | `/rebuild` 必须按**当前**配置实时构建 URL，不得复用初始化时的旧 `base_url` |
