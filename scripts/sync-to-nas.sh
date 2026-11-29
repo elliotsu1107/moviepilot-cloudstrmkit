@@ -87,8 +87,11 @@ else
 fi
 
 # --- rsync 参数 ---
+# 用 -rlt 而非 -a：只同步内容/目录结构与时间，保留远端已有的权限与属主
+# （NAS 插件仓常见 700 权限与 root 属组，强行改成本地值既无必要还可能报错）。
 RSYNC_ARGS=(
-    -a
+    -rlt
+    --checksum
     --delete
     --human-readable
     --itemize-changes
