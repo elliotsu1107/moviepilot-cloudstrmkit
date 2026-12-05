@@ -142,3 +142,24 @@ def test_scan_and_cleanup_orphans(tmp_path: Path) -> None:
     assert result["removed"] == 1
     assert not orphan.exists()
     assert keep.exists()
+
+
+def test_sync_merges_dir_attachments_instead_of_overwrite(tmp_path: Path) -> None:
+    syncer = _syncer(tmp_path)
+    local_dir = tmp_path / "movie"
+    local_dir.mkdir()
+    from cloudstrmkit.index import AttachmentEntry
+
+    old = AttachmentEntry(
+        pan_path="/movie/demo.nfo",
+        local_path=str(local_dir / "demo.nfo"),
+        size=1,
+    )
+    syncer._index.set_dir_attachments("/movie", [old])
+    syncer._list_pan_dir = lambda _d: [_Item("demo.srt")]  # type: ignore[method-assign]
+    syncer._download = lambda pickcode, target: bool(target.write_bytes(b"x") or True)  # type: ignore[method-assign]
+
+    syncer.sync_for_video("/movie/demo.mkv", local_dir / "demo.mkv")
+
+    records = syncer._index.get_dir_attachments("/movie")
+    assert sorted(Path(r.local_path).name for r in records) == ["demo.nfo", "demo.srt"]

@@ -65,7 +65,7 @@ class CloudStrmKit(_PluginBase):
         "moviepilot-cloudstrmkit/main/assets/icon.png"
     )
     # 插件版本
-    plugin_version = "0.11.0"
+    plugin_version = "0.11.1"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页

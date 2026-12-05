@@ -235,7 +235,14 @@ class AttachmentSyncer:
                 synced.append(record)
 
         if synced:
-            self._index.set_dir_attachments(pan_dir, synced)
+            # 按目录合并记录，避免同目录多集/多次同步互相覆盖（只增改、不缩小）
+            merged = {
+                record.local_path: record
+                for record in self._index.get_dir_attachments(pan_dir)
+            }
+            for record in synced:
+                merged[record.local_path] = record
+            self._index.set_dir_attachments(pan_dir, list(merged.values()))
             logger.info(f"【CloudStrmKit】附属文件同步 {len(synced)} 个：{local_dir}")
         if entry is not None:
             entry.attachments = synced
