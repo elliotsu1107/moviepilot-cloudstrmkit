@@ -56,13 +56,13 @@ class CloudStrmKit(_PluginBase):
     plugin_name = "云盘STRM工具箱"
     # 插件描述
     plugin_desc = "115 网盘 STRM 生成、302 直链播放与飞牛影视实时刷新。"
-    # 插件图标
+    # 插件图标（与 package.v3.json 保持一致）
     plugin_icon = (
-        "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
-        "refs/heads/v2/src/assets/images/misc/u115.png"
+        "https://raw.githubusercontent.com/elliotsu1107/"
+        "moviepilot-cloudstrmkit/main/assets/icon.png"
     )
     # 插件版本
-    plugin_version = "0.10.24"
+    plugin_version = "0.10.25"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页
