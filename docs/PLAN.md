@@ -3,7 +3,7 @@
 
 > 更新日期：2026-12-05
 > 对应版本：v0.11.0（规划中；当前生产 v0.10.25）
-> 状态：v0.11.0 开发中（P0 完成，T23–T25 待做）
+> 状态：v0.11.0 开发完成（71 用例），待部署与真机验证
 > 依据：`docs/PRD.md`、`docs/SPEC.md`
 
 ---
@@ -46,9 +46,9 @@
 | T20 | 测试基线：pytest 框架、conftest 桩、requirements-dev、核心模块基线用例 | ✅ | `abe2a4a` | T19 |
 | T21 | 风控冷却：错误码识别、分级退避、缓存优先、剩余 Retry-After、冷却状态与清除接口、换链计数 | ✅ | `54e3829` | T20 |
 | T22 | single-flight 换链 + 只读 `/diag/play-test` | ✅ | `54e3829` | T21 |
-| T23 | 补全任务化：BackfillTask 状态机/状态文件/暂停/互斥/通知/stop_service 收尾 | ⏳ | — | T20 |
-| T24 | 健康体检（9 项语义）+ 详情页健康面板 + 对账趋势 | ⏳ | — | T20 |
-| T25 | 发布与回归：升 0.11.0、SPEC/README/CHANGELOG/PLAN 证据、数据备份、回滚步骤、A4/A5/A6/A18/A19 回归 | ⏳ | — | T21 T22 T23 T24 |
+| T23 | 补全任务化：BackfillTask 状态机/状态文件/暂停/互斥/通知/stop_service 收尾 | ✅ | `8fd6fc2` | T20 |
+| T24 | 健康体检（9 项语义）+ 详情页健康面板 + 对账趋势 | ✅ | `8fd6fc2` | T20 |
+| T25 | 发布与回归：升 0.11.0、SPEC/README/CHANGELOG/PLAN 证据、数据备份、回滚步骤、A4/A5/A6/A18/A19 回归 | ⏳ 待部署 | `8fd6fc2` | T21 T22 T23 T24 |
 
 ---
 
@@ -134,14 +134,18 @@
 - 关键修订：冷却改为缓存优先 + 分级退避（复用 `cooldown_seconds`，不新增 `risk_cooldown_seconds`）；冷却作用域限定为换链/附件下载；补全任务独立状态机并纳入 `stop_service`；体检收敛为可判定项；测试基线前移；新增 T25 发布与回滚。
 - 移入 v0.11.1：附件补全 priority 模式（依赖 `media_type` 归一化）、每日摘要 `digest_cron`（缺按天数据源）。
 
-### 5.5 v0.11.0 开发期验证（进行中）
+### 5.5 v0.11.0 开发期验证
 
 | 项 | 结果 | 证据 |
 |---|---|---|
-| 单测 | 40 用例全绿（`python -m pytest -q`） | 本地 venv（Python 3.14.4）输出 |
-| 覆盖率 | strm 80%、index 76%、config 91%、u115 80%；reconcile/attachments/redirect 待补 | `--cov=plugins.v3/cloudstrmkit` |
+| 单测 | 71 用例全绿（`python -m pytest -q`） | 本地 venv（Python 3.14.4） |
+| 覆盖率 | 核心 8 模块合计约 72%（口径：8 模块语句加权）；新增逻辑：backfill 85%、u115 80% | `--cov=plugins.v3/cloudstrmkit` |
+| 覆盖偏低项 | reconcile 53%、attachments 63%（主流程/分支已覆盖，剩余为宿主交互路径） | 同上 |
 | A22a | 770004 分级冷却 60→300→900→3600；990001 不冷却；缓存命中冷却期仍可用 | `tests/test_u115.py` |
 | A22b | 5 并发同一 `(pickcode, UA)` 仅 1 次换链、等待者 4 次、超时 503 | `tests/test_u115.py` |
 | A22c | `/diag/play-test` 只读、直链仅返回 host、不写索引 | `tests/test_diagnostics.py` |
-| 待真机 | A22c 生产观察、A23 补全状态/暂停、A24 体检构造场景、A25 覆盖率门槛 | 待 T23–T25 完成后补 |
+| A23 | 后台任务启动/暂停/重载恢复/互斥/计数守恒（单元） | `tests/test_backfill.py` |
+| A24 | 健康九项：正常无 error、索引损坏 error、STRM 缺失 warn、待确认 warn、对账超时 error、映射缺失 warn、冷却 warn/授权 error | `tests/test_health.py` |
+| A25 | 核心 8 模块合计约 72%（≥70%）；新增逻辑 ≥80% | 覆盖率输出 |
+| 待真机 | 部署 v0.11.0 后执行 A22c 观察、A23 实机补全、A24 实机体检、A4/A5/A6/A18/A19 回归 | 待 T25 |
 
