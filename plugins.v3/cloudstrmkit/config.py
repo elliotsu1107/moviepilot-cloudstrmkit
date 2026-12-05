@@ -7,16 +7,12 @@ CloudStrmKit 插件配置模型。
 
 from __future__ import annotations
 
-from typing import List
-
 from pydantic import BaseModel, Field, field_validator
 
 # 默认视频扩展名（小写、逗号分隔）
 DEFAULT_VIDEO_EXTS = "mkv,mp4,ts,m2ts,avi,mov,wmv"
 # 默认附属文件扩展名（NFO/海报/字幕）
 DEFAULT_COPY_EXTS = "nfo,jpg,jpeg,png,webp,srt,ass,ssa,sub"
-# 默认媒体类型
-DEFAULT_MEDIA_TYPES = ["movie", "tv"]
 
 
 class CloudStrmKitConfig(BaseModel):
@@ -40,19 +36,12 @@ class CloudStrmKitConfig(BaseModel):
     # 扫描过滤
     video_exts: str = Field(default=DEFAULT_VIDEO_EXTS, description="视频扩展名")
     min_size_mb: int = Field(default=100, ge=0, description="最小文件大小（MB）")
-    media_types: List[str] = Field(
-        default_factory=lambda: list(DEFAULT_MEDIA_TYPES), description="处理的媒体类型"
-    )
     library_roots: str = Field(default="", description="对账用的 115 媒体库根路径，多行")
 
     # 302 与限频
     cache_ttl: int = Field(
         default=7200, ge=30, description="直链缓存秒数（自动受直链有效期约束）"
     )
-    web_channel_enabled: bool = Field(
-        default=False, description="启用 115 网页版换链（官方下载通道，速度更快）"
-    )
-    web_cookie: str = Field(default="", description="115 网页版 Cookie（仅 web 渠道需要）")
     qps: float = Field(default=2.0, gt=0, description="115 换链限频（每秒请求数）")
     cooldown_seconds: int = Field(default=60, ge=0, description="风控冷却秒数")
     secret: str = Field(default="", description="STRM 签名密钥")

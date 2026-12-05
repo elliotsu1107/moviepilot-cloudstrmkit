@@ -102,7 +102,6 @@ class CloudStrmKit(_PluginBase):
         :param config: 插件配置字典
         """
         self._config = self._parse_config(config)
-        self._backfilling = False
         self._last_backfill: Optional[Dict[str, Any]] = None
         data_dir = self.get_data_path()
         self._index = StrmIndex(data_dir)
