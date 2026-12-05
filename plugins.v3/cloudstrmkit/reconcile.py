@@ -149,6 +149,7 @@ class Reconciler:
         """
         removed = 0
         failed = 0
+        removed_paths: List[str] = []
         for item in list(self._pending):
             entry = self._index.get(str(item.get("id") or ""))
             if entry is None:
@@ -168,7 +169,7 @@ class Reconciler:
         except Exception:  # noqa: BLE001
             pass
         logger.info(f"【CloudStrmKit】确认删除完成：{removed} 条，失败 {failed}")
-        return {"removed": removed, "failed": failed}
+        return {"removed": removed, "failed": failed, "removed_paths": removed_paths}
 
     def _delete_candidates(self, candidates: List[IndexEntry]) -> Tuple[int, bool]:
         """
@@ -358,13 +359,13 @@ class Reconciler:
             return [], False
         videos: List[Tuple[str, int, str]] = []
         root_status: List[Dict[str, Any]] = []
-        scan_ok = False
+        scan_ok = True
         for root in roots:
             before = len(videos)
             ok = self._walk(Path(root), videos)
             root_status.append({"root": root, "ok": ok, "found": len(videos) - before})
-            scan_ok = scan_ok or ok
             if not ok:
+                scan_ok = False
                 # 目录列举失败（含风控/异常）：中止后续根目录，避免放大请求
                 logger.warning("【CloudStrmKit】目录扫描失败，中止剩余根目录")
                 break
@@ -481,7 +482,6 @@ class Reconciler:
         effective_mode = (mode or self._config.reconcile_mode or "history").strip().lower()
         if effective_mode not in {"history", "scan"}:
             effective_mode = "history"
-        self._scan_interval = 0.5 if effective_mode == "scan" else 0.0
         scope = [
             item.strip().replace("\\", "/").rstrip("/")
             for item in (paths or [])
@@ -491,6 +491,8 @@ class Reconciler:
             if self._running:
                 return {"success": False, "message": "对账正在进行中", "data": self._last_run or {}}
             self._running = True
+            # 节流参数必须在持锁后设置，避免并发对账把运行中的 scan 节流改掉
+            self._scan_interval = 0.5 if effective_mode == "scan" else 0.0
         started = time.monotonic()
         result: Dict[str, Any] = {
             "success": True,

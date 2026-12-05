@@ -254,8 +254,9 @@ class PlayService:
 
         :param item: 日志条目
         """
-        self._logs.append(item)
-        self._persist()
+        with self._log_lock:
+            self._logs.append(item)
+            self._persist()
 
     def recent_logs(self, limit: int = 50) -> list:
         """
