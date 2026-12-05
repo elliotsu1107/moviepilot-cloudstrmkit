@@ -109,7 +109,13 @@ class PlayService:
             return self._reject(502, f"115 授权失败：{err}", entry_id, user_agent, client_ip, started)
         except U115RateLimited as err:
             return self._reject(
-                503, f"115 限频：{err}", entry_id, user_agent, client_ip, started, retry_after=30
+                503,
+                f"115 限频：{err}",
+                entry_id,
+                user_agent,
+                client_ip,
+                started,
+                retry_after=getattr(err, "retry_after", 0) or 30,
             )
         except U115Error as err:
             return self._reject(502, f"115 换链失败：{err}", entry_id, user_agent, client_ip, started)

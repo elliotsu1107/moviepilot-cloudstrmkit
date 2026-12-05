@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional
 
 from app.sdk.logging import logger
 
+from .u115 import U115AuthError, U115Error, U115RateLimited
+
 # 事件记录保留条数
 EVENT_LOG_LIMIT = 50
 
@@ -386,3 +388,77 @@ def probe_u115_list(pan_path: str) -> Dict[str, Any]:
 
     result["ok"] = "host_list_count" in result
     return result
+
+
+def probe_play_test(
+    index: Any,
+    u115: Any,
+    entry_id: str,
+    user_agent: str = "",
+) -> Dict[str, Any]:
+    """
+    只读播放自检：按索引条目换链并 HEAD 探测直链。
+
+    约束：不回填 pickcode、不写索引、不写播放日志；直链只返回 host，不返回完整 URL。
+
+    :param index: STRM 索引
+    :param u115: 115 客户端
+    :param entry_id: 索引条目 ID
+    :param user_agent: 指定换链 UA；为空时使用自检 UA
+    :return: 结构化自检结果
+    """
+    started = time.monotonic()
+    result: Dict[str, Any] = {
+        "ok": False,
+        "entry_id": entry_id,
+        "cached": False,
+        "pickcode_present": False,
+        "pickcode_filled": False,
+        "head_status": None,
+        "head_error": None,
+        "host": None,
+        "elapsed_ms": 0.0,
+    }
+
+    def finish(**updates: Any) -> Dict[str, Any]:
+        result.update(updates)
+        result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+        return result
+
+    entry = index.get(entry_id) if index is not None else None
+    if entry is None:
+        return finish(error="索引条目不存在")
+
+    pickcode = str(getattr(entry, "pickcode", "") or "")
+    result["pickcode_present"] = bool(pickcode)
+    if not pickcode:
+        try:
+            pickcode = u115.get_pickcode(entry.pan_path)
+        except Exception as err:  # noqa: BLE001 - 自检统一返回结构化错误
+            return finish(error=f"查询 pickcode 失败：{err}")
+        result["pickcode_filled"] = True  # 仅内存使用，不回填索引
+
+    ua = (user_agent or "CloudStrmKit/play-test").strip()
+    try:
+        url = u115.get_download_url(pickcode, ua)
+    except U115RateLimited as err:
+        return finish(error=str(err), retry_after=getattr(err, "retry_after", 0), status=503)
+    except U115AuthError as err:
+        return finish(error=str(err), status=502)
+    except U115Error as err:
+        return finish(error=str(err), status=502)
+
+    result["cached"] = bool(getattr(u115, "last_cached", False))
+    result["host"] = urllib.parse.urlsplit(url).netloc
+    try:
+        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": ua})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=8) as response:
+            result["head_status"] = int(getattr(response, "status", 0) or 0)
+    except urllib.error.HTTPError as err:
+        result["head_status"] = int(err.code)
+    except Exception as err:  # noqa: BLE001 - HEAD 失败不影响换链结论
+        result["head_error"] = str(err)
+
+    result["ok"] = True
+    return finish()

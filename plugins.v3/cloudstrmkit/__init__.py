@@ -26,6 +26,7 @@ from .config import CloudStrmKitConfig
 from .diagnostics import (
     DiagEventLog,
     extract_transfer_fields,
+    probe_play_test,
     probe_u115_download,
     probe_u115_list,
 )
@@ -110,7 +111,11 @@ class CloudStrmKit(_PluginBase):
         secret = self._config.secret or self._ensure_secret(config)
         self._mapper = PathMapper(self._config.path_mappings)
         self._builder = StrmContentBuilder(self._config.base_url, secret, PLUGIN_ID)
-        self._u115 = U115Client(cache_ttl=self._config.cache_ttl, qps=self._config.qps)
+        self._u115 = U115Client(
+            cache_ttl=self._config.cache_ttl,
+            qps=self._config.qps,
+            cooldown_seconds=self._config.cooldown_seconds,
+        )
         self._notifier = Notifier(self._config.notify_enabled)
         self._fnos = FnosRefresher(self._config.fnos_instance)
         self._play = PlayService(
@@ -404,6 +409,22 @@ class CloudStrmKit(_PluginBase):
                 "description": "清空 T3 诊断事件记录",
             },
             {
+                "path": "/diag/play-test",
+                "endpoint": self.api_play_test,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "播放自检（只读）",
+                "description": "按索引条目换链并 HEAD 探测直链；不回填索引、不写播放日志、不返回完整直链",
+            },
+            {
+                "path": "/diag/cooldown/clear",
+                "endpoint": self.api_clear_cooldown,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清除 115 风控冷却",
+                "description": "手动清除 115 分级冷却状态与连续计数",
+            },
+            {
                 "path": "/play",
                 "endpoint": self.api_play,
                 "methods": ["GET", "HEAD"],
@@ -541,6 +562,9 @@ class CloudStrmKit(_PluginBase):
         :return: 统一响应结构
         """
         stats = self._index.stats() if self._index is not None else {}
+        if self._u115 is not None:
+            stats = dict(stats)
+            stats["u115"] = self._u115.cooldown_info()
         return {"success": True, "message": "", "data": stats}
 
     # ------------------------------------------------------------------
@@ -1185,6 +1209,35 @@ class CloudStrmKit(_PluginBase):
             }
         result = self._attachments.cleanup_orphans(self._config.strm_root_local, files)
         return {"success": True, "message": "", "data": result}
+
+    def api_play_test(self, id: str = "", ua: str = "") -> Dict[str, Any]:
+        """
+        只读播放自检。
+
+        :param id: 索引条目 ID
+        :param ua: 可选，指定换链 UA
+        :return: 统一响应结构
+        """
+        if not id:
+            return {"success": False, "message": "缺少 id 参数（索引条目 ID）", "data": None}
+        if self._index is None or self._u115 is None:
+            return {"success": False, "message": "插件未初始化", "data": None}
+        result = probe_play_test(self._index, self._u115, id, ua)
+        return {
+            "success": bool(result.get("ok")),
+            "message": str(result.get("error") or ""),
+            "data": result,
+        }
+
+    def api_clear_cooldown(self) -> Dict[str, Any]:
+        """
+        清除 115 风控冷却状态。
+
+        :return: 统一响应结构
+        """
+        if self._u115 is None:
+            return {"success": False, "message": "插件未初始化", "data": None}
+        return {"success": True, "message": "已清除", "data": self._u115.clear_cooldown()}
 
     def api_notify_test(self) -> Dict[str, Any]:
         """

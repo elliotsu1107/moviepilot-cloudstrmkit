@@ -46,9 +46,30 @@ class U115AuthError(U115Error):
 class U115RateLimited(U115Error):
     """115 限频或风控冷却。"""
 
+    def __init__(self, message: str, retry_after: int = 0, code: Any = None) -> None:
+        """
+        :param message: 错误说明
+        :param retry_after: 建议等待秒数
+        :param code: 115 业务错误码（如 770004）
+        """
+        super().__init__(message)
+        self.retry_after = max(0, int(retry_after or 0))
+        self.code = code
+
 
 class U115NotFound(U115Error):
     """文件不存在或无法获取下载地址。"""
+
+
+def _copy_u115_error(error: BaseException) -> U115Error:
+    """跨线程等待时复制错误，避免复用同一异常的 traceback。"""
+    if isinstance(error, U115RateLimited):
+        return U115RateLimited(str(error), retry_after=error.retry_after, code=error.code)
+    if isinstance(error, U115AuthError):
+        return U115AuthError(str(error))
+    if isinstance(error, U115NotFound):
+        return U115NotFound(str(error))
+    return U115Error(str(error))
 
 
 class _TTLCache:
@@ -189,6 +210,8 @@ class U115Client:
         cache_ttl: int = 7200,
         qps: float = 2.0,
         cache_maxsize: int = 1024,
+        cooldown_seconds: int = 60,
+        singleflight_timeout: float = 20.0,
     ) -> None:
         """
         初始化客户端。
@@ -196,6 +219,8 @@ class U115Client:
         :param cache_ttl: 直链缓存有效期（秒）
         :param qps: 全局请求限频（每秒请求数）
         :param cache_maxsize: 直链缓存最大条目数
+        :param cooldown_seconds: 风控冷却基数（秒），连续触发按 1/5/15/60 倍退避
+        :param singleflight_timeout: 等待同一文件换链结果的超时秒数
         """
         self._cache = _TTLCache(cache_maxsize)
         self._ttl = max(30, int(cache_ttl))
@@ -203,6 +228,24 @@ class U115Client:
         self._throttle_lock = threading.Lock()
         self._last_request_at = 0.0
         self._last_cached = False
+        # 风控冷却状态（分级退避）与换链计数
+        self._base_cooldown = max(1, int(cooldown_seconds))
+        self._risk_lock = threading.Lock()
+        self._cooldown_until_mono = 0.0
+        self._cooldown_until_wall = 0.0
+        self._risk_strikes = 0
+        self._risk_reason = ""
+        self._last_error_code: Any = None
+        self._counters = {
+            "chain_attempts": 0,
+            "cache_hits": 0,
+            "chain_failures": 0,
+            "singleflight_waits": 0,
+        }
+        # 同一 (pickcode, UA) 的并发换链去重
+        self._flight_lock = threading.Lock()
+        self._flights: Dict[str, Dict[str, Any]] = {}
+        self._singleflight_timeout = max(0.01, float(singleflight_timeout))
 
     @property
     def last_cached(self) -> bool:
@@ -291,7 +334,7 @@ class U115Client:
             if err.code in (401, 403):
                 raise U115AuthError(f"115 授权失败（HTTP {err.code}）") from err
             if err.code == 429:
-                raise U115RateLimited("115 限频（HTTP 429）") from err
+                raise U115RateLimited("115 限频（HTTP 429）", retry_after=30, code=429) from err
             raise U115Error(f"115 接口返回 HTTP {err.code}") from err
         except Exception as err:  # noqa: BLE001 - 网络层统一包装
             raise U115Error(f"115 接口请求失败：{err}") from err
@@ -307,13 +350,91 @@ class U115Client:
             if code in (401, 403):
                 raise U115AuthError(f"115 授权失败（code={code} {message}）")
             if code == 429:
-                raise U115RateLimited(f"115 限频（code={code} {message}）")
+                raise U115RateLimited(f"115 限频（code={code} {message}）", retry_after=30, code=429)
+            if code == 770004:
+                raise U115RateLimited(f"115 访问上限（code={code} {message}）", code=770004)
+            if code == 990001:
+                raise U115AuthError(f"115 登录失效（code={code} {message}）")
             raise U115Error(f"115 业务错误（code={code} {message}）")
         return payload.get("data") or {}
 
+    # ------------------------------------------------------------------
+    # 风控冷却与计数
+    # ------------------------------------------------------------------
+    def _cooldown_remaining(self) -> int:
+        """返回当前冷却剩余秒数（0 表示未冷却）。"""
+        with self._risk_lock:
+            return max(0, int(self._cooldown_until_mono - time.monotonic()))
+
+    def _check_cooldown(self) -> None:
+        """冷却期内直接拒绝换链，避免持续触发风控。"""
+        remaining = self._cooldown_remaining()
+        if remaining > 0:
+            with self._risk_lock:
+                reason = self._risk_reason or "115 风控冷却"
+            raise U115RateLimited(f"115 冷却中：{reason}", retry_after=remaining)
+
+    def _register_risk(self, code: Any, reason: str) -> int:
+        """记录一次风控命中并按 1/5/15/60 倍分级退避（上限 3600 秒）。"""
+        factors = (1, 5, 15, 60)
+        with self._risk_lock:
+            self._risk_strikes += 1
+            factor = factors[min(self._risk_strikes, len(factors)) - 1]
+            seconds = min(3600, self._base_cooldown * factor)
+            self._cooldown_until_mono = time.monotonic() + seconds
+            self._cooldown_until_wall = time.time() + seconds
+            self._risk_reason = reason
+            self._last_error_code = code
+        logger.warning(
+            f"【CloudStrmKit】115 风控冷却 {seconds} 秒（连续第 {self._risk_strikes} 次）：{reason}"
+        )
+        return seconds
+
+    def _register_short_cooldown(self, code: Any, reason: str, seconds: int = 30) -> int:
+        """记录一次短冷却（HTTP 429 等），不计入 770004 连续次数。"""
+        with self._risk_lock:
+            self._cooldown_until_mono = time.monotonic() + seconds
+            self._cooldown_until_wall = time.time() + seconds
+            self._risk_reason = reason
+            self._last_error_code = code
+        logger.warning(f"【CloudStrmKit】115 短冷却 {seconds} 秒：{reason}")
+        return seconds
+
+    def _reset_risk(self) -> None:
+        """换链成功后清零冷却与连续计数。"""
+        with self._risk_lock:
+            self._cooldown_until_mono = 0.0
+            self._cooldown_until_wall = 0.0
+            self._risk_strikes = 0
+            self._risk_reason = ""
+            self._last_error_code = None
+
+    def clear_cooldown(self) -> Dict[str, Any]:
+        """手动清除冷却状态（运维接口用）。"""
+        self._reset_risk()
+        logger.info("【CloudStrmKit】已手动清除 115 风控冷却")
+        return self.cooldown_info()
+
+    def cooldown_info(self) -> Dict[str, Any]:
+        """返回冷却状态与换链计数（供 /stats 与验收观察）。"""
+        with self._risk_lock:
+            remaining = max(0, int(self._cooldown_until_mono - time.monotonic()))
+            info = {
+                "cooldown_remaining": remaining,
+                "cooldown_until": (
+                    int(self._cooldown_until_wall) if remaining > 0 else None
+                ),
+                "risk_strikes": self._risk_strikes,
+                "reason": self._risk_reason or None,
+                "last_error_code": self._last_error_code,
+                "base_cooldown": self._base_cooldown,
+            }
+            info.update(self._counters)
+            return info
+
     def get_download_url(self, pickcode: str, user_agent: str) -> str:
         """
-        获取 115 直链（带缓存，缓存时长与直链有效期对齐，失败自动重试一次）。
+        获取 115 直链（缓存优先 + single-flight 去重）。
 
         :param pickcode: 文件提取码
         :param user_agent: 请求方 UA（直链绑定此 UA）
@@ -325,11 +446,72 @@ class U115Client:
         cached = self._cache.get(key)
         if cached:
             self._last_cached = True
+            with self._risk_lock:
+                self._counters["cache_hits"] += 1
             return str(cached)
         self._last_cached = False
+        # 缓存优先：命中缓存的直链在冷却期仍可使用；未命中才受冷却约束
+        self._check_cooldown()
+
+        leader, flight = self._flight_begin(key)
+        if not leader:
+            if not flight["event"].wait(self._singleflight_timeout):
+                with self._flight_lock:
+                    flight["waiters"] = max(0, int(flight["waiters"]) - 1)
+                raise U115RateLimited("等待同一文件换链超时", retry_after=5)
+            with self._flight_lock:
+                flight["waiters"] = max(0, int(flight["waiters"]) - 1)
+                url, error = flight["url"], flight["error"]
+                if flight["waiters"] == 0:
+                    self._flights.pop(key, None)
+            if error is not None:
+                raise _copy_u115_error(error)
+            with self._risk_lock:
+                self._counters["singleflight_waits"] += 1
+            return str(url)
+
+        try:
+            url = self._fetch_download_url(pickcode, ua, key)
+        except BaseException as err:  # noqa: BLE001 - 原样传递给等待者
+            self._flight_end(key, flight, None, err)
+            raise
+        self._flight_end(key, flight, url, None)
+        return url
+
+    def _flight_begin(self, key: str) -> Tuple[bool, Dict[str, Any]]:
+        """登记一个换链航班；返回 (是否 leader, 航班状态)。"""
+        with self._flight_lock:
+            flight = self._flights.get(key)
+            if flight is None:
+                flight = {"event": threading.Event(), "url": None, "error": None, "waiters": 0}
+                self._flights[key] = flight
+                return True, flight
+            flight["waiters"] = int(flight["waiters"]) + 1
+            return False, flight
+
+    def _flight_end(self, key: str, flight: Dict[str, Any], url: Optional[str], error: Any) -> None:
+        """结束航班并唤醒等待者；无人等待时清理键。"""
+        with self._flight_lock:
+            flight["url"] = url
+            flight["error"] = error
+            flight["event"].set()
+            if int(flight["waiters"]) == 0:
+                self._flights.pop(key, None)
+
+    def _fetch_download_url(self, pickcode: str, ua: str, key: str) -> str:
+        """实际执行换链（leader 路径，含一次重试与风控登记）。"""
+        cached = self._cache.get(key)
+        if cached:
+            self._last_cached = True
+            with self._risk_lock:
+                self._counters["cache_hits"] += 1
+            return str(cached)
+        self._check_cooldown()
         last_error: Optional[U115Error] = None
         for attempt in range(2):
             try:
+                with self._risk_lock:
+                    self._counters["chain_attempts"] += 1
                 data = self._request_downurl(pickcode, ua)
                 url = _extract_first_url(data)
                 if not url:
@@ -337,15 +519,31 @@ class U115Client:
                 ttl = _ttl_from_url(url, self._ttl)
                 if ttl > 0:
                     self._cache.set(key, url, ttl)
+                self._reset_risk()
                 logger.debug(f"【CloudStrmKit】115 换链成功：{pickcode} UA={ua[:40]}")
                 return url
-            except (U115AuthError, U115RateLimited, U115NotFound):
+            except U115RateLimited as err:
+                with self._risk_lock:
+                    self._counters["chain_failures"] += 1
+                code = getattr(err, "code", None)
+                if code == 770004:
+                    seconds = self._register_risk(code, str(err))
+                else:
+                    seconds = self._register_short_cooldown(code, str(err), 30)
+                raise U115RateLimited(str(err), retry_after=seconds, code=code) from err
+            except U115AuthError:
+                with self._risk_lock:
+                    self._counters["chain_failures"] += 1
+                raise
+            except U115NotFound:
                 raise
             except U115Error as err:
                 last_error = err
                 if attempt == 0:
                     logger.warning(f"【CloudStrmKit】115 换链失败，0.5 秒后重试：{err}")
                     time.sleep(0.5)
+        with self._risk_lock:
+            self._counters["chain_failures"] += 1
         raise last_error or U115Error("115 换链失败")
 
     # ------------------------------------------------------------------
