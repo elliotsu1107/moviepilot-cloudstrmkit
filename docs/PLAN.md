@@ -3,7 +3,7 @@
 
 > 更新日期：2026-12-05
 > 对应版本：v0.11.0（规划中；当前生产 v0.10.25）
-> 状态：v0.10.25 稳定运行；v0.11.0 已按独立审查修订，待实施
+> 状态：v0.11.0 开发中（P0 完成，T23–T25 待做）
 > 依据：`docs/PRD.md`、`docs/SPEC.md`
 
 ---
@@ -42,10 +42,10 @@
 | T16 | `scan` 节流与风控中止保护、手动对账 `mode` 参数 | ✅ | `6cd05fd` `10e9eab` | T10 |
 | T17 | 附件补全（分批/定时/同步小批量）、索引路径迁移、pickcode 回填 | ✅ | `42fb718` `92af0f5` `2aa1f84` | T9 |
 | T18 | 详情页可视化与对账明细/历史持久化、播放日志持久化与 24 小时去重 | ✅ | `4d60775` `96da76b` `ea9a34c` | T12 |
-| T19 | 前置修复：`confirm_pending` 未定义变量、scan 节流锁顺序、scan_ok 部分成功、播放日志并发写；清理死配置（web_channel/media_types） | ⏳ | — | 无 |
-| T20 | 测试基线：pytest 框架、conftest 桩、requirements-dev、核心模块基线用例 | ⏳ | — | T19 |
-| T21 | 风控冷却：错误码识别、分级退避、缓存优先、剩余 Retry-After、冷却状态与清除接口、换链计数 | ⏳ | — | T20 |
-| T22 | single-flight 换链 + 只读 `/diag/play-test` | ⏳ | — | T21 |
+| T19 | 前置修复：`confirm_pending` 未定义变量、scan 节流锁顺序、scan_ok 部分成功、播放日志并发写；清理死配置（web_channel/media_types） | ✅ | `afb1269` `fc345f1` | 无 |
+| T20 | 测试基线：pytest 框架、conftest 桩、requirements-dev、核心模块基线用例 | ✅ | `abe2a4a` | T19 |
+| T21 | 风控冷却：错误码识别、分级退避、缓存优先、剩余 Retry-After、冷却状态与清除接口、换链计数 | ✅ | `54e3829` | T20 |
+| T22 | single-flight 换链 + 只读 `/diag/play-test` | ✅ | `54e3829` | T21 |
 | T23 | 补全任务化：BackfillTask 状态机/状态文件/暂停/互斥/通知/stop_service 收尾 | ⏳ | — | T20 |
 | T24 | 健康体检（9 项语义）+ 详情页健康面板 + 对账趋势 | ⏳ | — | T20 |
 | T25 | 发布与回归：升 0.11.0、SPEC/README/CHANGELOG/PLAN 证据、数据备份、回滚步骤、A4/A5/A6/A18/A19 回归 | ⏳ | — | T21 T22 T23 T24 |
@@ -133,3 +133,15 @@
 - 审查结论：方向认可、原方案不通过；已按意见修订为「前置修复 → 测试基线 → P0/P1/P2 → 发布回归」。
 - 关键修订：冷却改为缓存优先 + 分级退避（复用 `cooldown_seconds`，不新增 `risk_cooldown_seconds`）；冷却作用域限定为换链/附件下载；补全任务独立状态机并纳入 `stop_service`；体检收敛为可判定项；测试基线前移；新增 T25 发布与回滚。
 - 移入 v0.11.1：附件补全 priority 模式（依赖 `media_type` 归一化）、每日摘要 `digest_cron`（缺按天数据源）。
+
+### 5.5 v0.11.0 开发期验证（进行中）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 单测 | 40 用例全绿（`python -m pytest -q`） | 本地 venv（Python 3.14.4）输出 |
+| 覆盖率 | strm 80%、index 76%、config 91%、u115 80%；reconcile/attachments/redirect 待补 | `--cov=plugins.v3/cloudstrmkit` |
+| A22a | 770004 分级冷却 60→300→900→3600；990001 不冷却；缓存命中冷却期仍可用 | `tests/test_u115.py` |
+| A22b | 5 并发同一 `(pickcode, UA)` 仅 1 次换链、等待者 4 次、超时 503 | `tests/test_u115.py` |
+| A22c | `/diag/play-test` 只读、直链仅返回 host、不写索引 | `tests/test_diagnostics.py` |
+| 待真机 | A22c 生产观察、A23 补全状态/暂停、A24 体检构造场景、A25 覆盖率门槛 | 待 T23–T25 完成后补 |
+
