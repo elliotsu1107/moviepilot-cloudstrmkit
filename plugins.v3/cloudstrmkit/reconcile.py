@@ -171,12 +171,14 @@ class Reconciler:
         logger.info(f"【CloudStrmKit】确认删除完成：{removed} 条，失败 {failed}")
         return {"removed": removed, "failed": failed, "removed_paths": removed_paths}
 
-    def _delete_candidates(self, candidates: List[IndexEntry]) -> Tuple[int, bool]:
+    def _delete_candidates(
+        self, candidates: List[IndexEntry]
+    ) -> Tuple[int, bool, List[str]]:
         """
         删除候选条目（可逐条确认 115 文件确实不存在，异常时中止）。
 
         :param candidates: 候选索引条目
-        :return: (删除数量, 是否因 115 查询异常中止)
+        :return: (删除数量, 是否因 115 查询异常中止, 已删除的 115 路径)
         """
         removed = 0
         removed_paths: List[str] = []
@@ -199,6 +201,7 @@ class Reconciler:
                 remove_strm(Path(entry.strm_path))
                 if self._index.remove(entry.id) is not None:
                     removed += 1
+                    removed_paths.append(entry.pan_path)
             except Exception as err:  # noqa: BLE001
                 logger.warning(f"【CloudStrmKit】清理孤儿失败：{entry.strm_path}：{err}")
         return removed, False, removed_paths
@@ -507,6 +510,8 @@ class Reconciler:
             "removed_items": [],
             "refreshed_dirs": [],
         }
+        # finally 会在早退路径引用，必须在 try 之前初始化
+        refresh_dirs: List[Path] = []
         try:
             videos: List[Tuple[str, int, str]] = []
             scan_ok = False
@@ -543,7 +548,7 @@ class Reconciler:
             if self._attachments is not None:
                 self._attachments.clear_cache()
             pan_paths = {path for path, _, _ in videos}
-            refresh_dirs: List[Path] = []
+            refresh_dirs = []
             pickcode_cache: Dict[str, str] = {}
 
             # 1. 补漏生成（先写文件，最后批量落索引）
