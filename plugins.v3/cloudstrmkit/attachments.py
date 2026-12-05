@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from app.sdk.logging import logger
 
@@ -261,31 +261,56 @@ class AttachmentSyncer:
             return False
         return False
 
-    def backfill(self, limit: int = 50, interval: float = 0.5) -> Dict[str, Any]:
+    def backfill(
+        self,
+        limit: int = 50,
+        interval: float = 0.5,
+        should_stop: Optional[Callable[[], bool]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         """
         补全缺失附件：遍历索引，对本地缺少相关附件的条目逐个从 115 同步。
 
         :param limit: 本次最多处理的条目数
         :param interval: 每处理一个条目的间隔秒数（节流，防 115 风控）
-        :return: 统计结果
+        :param should_stop: 停止回调（条目边界检查）
+        :param on_progress: 进度回调（计数器快照）
+        :return: 统计结果（含 stopped 标记）
         """
         logger.info(f"【CloudStrmKit】附件补全开始：limit={limit}，索引条目={len(self._index)}")
-        processed = 0
-        synced_videos = 0
-        synced_files = 0
-        skipped = 0
-        failed = 0
+        counters: Dict[str, Any] = {
+            "total": len(self._index),
+            "processed": 0,
+            "skipped_existing": 0,
+            "skipped_missing_dir": 0,
+            "synced_videos": 0,
+            "synced_files": 0,
+            "failed": 0,
+            "stopped": False,
+        }
+
+        def emit() -> None:
+            if on_progress is not None:
+                on_progress(dict(counters))
+
+        emit()
         for entry in self._index.all_items():
-            if processed >= limit:
+            if should_stop is not None and should_stop():
+                counters["stopped"] = True
+                break
+            if counters["processed"] >= limit:
                 break
             local_dir = Path(entry.strm_path).parent
             if not local_dir.exists():
+                counters["skipped_missing_dir"] += 1
+                emit()
                 continue
             video_stem = Path(entry.pan_path).stem
             if self._has_related_attachments(local_dir, video_stem):
-                skipped += 1
+                counters["skipped_existing"] += 1
+                emit()
                 continue
-            processed += 1
+            counters["processed"] += 1
             try:
                 records = self.sync_for_video(
                     entry.pan_path,
@@ -293,29 +318,28 @@ class AttachmentSyncer:
                     entry,
                 )
                 if records:
-                    synced_videos += 1
-                    synced_files += len(records)
+                    counters["synced_videos"] += 1
+                    counters["synced_files"] += len(records)
             except Exception as err:  # noqa: BLE001
-                failed += 1
+                counters["failed"] += 1
                 logger.warning(f"【CloudStrmKit】附件补全失败：{entry.pan_path}：{err}")
-            if processed % 10 == 0:
+            if counters["processed"] % 10 == 0:
                 logger.info(
-                    f"【CloudStrmKit】附件补全进度：处理 {processed}，"
-                    f"同步视频 {synced_videos}，文件 {synced_files}，跳过 {skipped}"
+                    f"【CloudStrmKit】附件补全进度：处理 {counters['processed']}，"
+                    f"同步视频 {counters['synced_videos']}，文件 {counters['synced_files']}，"
+                    f"跳过 {counters['skipped_existing']}"
                 )
+            emit()
             if interval > 0:
                 time.sleep(interval)
+        counters["skipped"] = counters["skipped_existing"]
         logger.info(
-            f"【CloudStrmKit】附件补全完成：处理 {processed}，同步视频 {synced_videos}，"
-            f"同步文件 {synced_files}，跳过 {skipped}，失败 {failed}"
+            f"【CloudStrmKit】附件补全结束：处理 {counters['processed']}，"
+            f"同步视频 {counters['synced_videos']}，同步文件 {counters['synced_files']}，"
+            f"跳过 {counters['skipped_existing']}，失败 {counters['failed']}，"
+            f"停止={counters['stopped']}"
         )
-        return {
-            "processed": processed,
-            "synced_videos": synced_videos,
-            "synced_files": synced_files,
-            "skipped": skipped,
-            "failed": failed,
-        }
+        return counters
 
     def cleanup_for_video(self, pan_video_path: str, local_video_path: Path) -> int:
         """

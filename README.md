@@ -173,7 +173,7 @@ volumes:
 | `attachment_backfill_limit` | `50` | 附件补全单次处理条目数 |
 | `cache_ttl` | `7200` | 直链缓存秒数（自动受直链有效期约束） |
 | `qps` | `2.0` | 115 换链限频（每秒请求数） |
-| `cooldown_seconds` | `60` | 风控冷却秒数 |
+| `cooldown_seconds` | `60` | 风控冷却基数（连续 770004 按 1/5/15/60 倍退避） |
 | `delete_sync` | `true` | 115 删除后同步删除本地 STRM（仅 `scan` 模式） |
 | `delete_sync_verify` | `true` | 删除前逐条确认 115 确实不存在（防误删） |
 | `delete_sync_batch_limit` | `20` | 单次自动删除上限，超过挂起等人工确认 |
@@ -220,11 +220,16 @@ volumes:
 | GET | `/delete/pending` | bear | 待确认删除列表（超过阈值挂起） |
 | POST | `/delete/confirm` | bear | 确认删除挂起的 STRM |
 | POST | `/delete/cancel` | bear | 取消删除（清空列表） |
-| POST | `/attachments/backfill` | bear | 附件补全（`?limit=` 单次条目数，同步执行） |
+| POST | `/attachments/backfill` | bear | 启动附件补全后台任务（`?limit=` 单次条目数） |
+| GET | `/attachments/backfill/status` | bear | 补全任务状态与进度 |
+| POST | `/attachments/backfill/pause` | bear | 请求暂停补全任务 |
 | GET | `/attachments/orphans` | bear | 扫描孤儿附属文件（只读） |
 | POST | `/attachments/cleanup` | bear | 确认清理孤儿附属文件（`?paths=` 逗号分隔） |
 | GET | `/diag/event-log` | bear | 最近整理事件载荷 |
 | POST | `/diag/backfill-pickcode` | bear | 回填索引中缺失的 pickcode |
+| GET | `/diag/health` | bear | 九项健康体检（索引/STRM/对账/磁盘/映射/附件/115/飞牛） |
+| GET | `/diag/play-test` | bear | 只读播放自检（换链 + HEAD） |
+| POST | `/diag/cooldown/clear` | bear | 清除 115 风控冷却 |
 | GET | `/diag/migrate-path` | bear | 迁移索引 STRM 路径前缀（`?old=`/`?new=`，迁移后执行 `/rebuild`） |
 | GET | `/diag/u115` | bear | 115 换链探针（UA 绑定验证） |
 | GET | `/diag/u115-list` | bear | 115 目录列举诊断 |
@@ -243,6 +248,7 @@ volumes:
 | `last_reconcile.json` | 最近一次对账结果（含补漏/清理/刷新明细） |
 | `reconcile_history.json` | 最近 20 次对账结果 |
 | `play_logs.json` | 播放日志（最多 200 条，重启/重载保留） |
+| `backfill_state.json` | 附件补全任务状态与进度（重载后标记 interrupted） |
 | `diag_events.json` | 整理事件诊断记录（`/diag/event-log`） |
 
 ### 已知限制
@@ -257,7 +263,8 @@ volumes:
 - **飞牛刷新需管理员账号**：非管理员实例会刷新失败
 - **路径映射必须覆盖媒体库根**：未映射的 115 路径会被跳过并记录警告
 - **首次全量建立索引依赖整理历史**：若历史缺失，需用 `scan` 模式（较慢）
-- **附件补全分批执行**：大索引需按 `attachment_backfill_limit` 分多天补完，已跳过已有附件的条目
+- **附件补全分批执行**：大索引需按 `attachment_backfill_limit` 分多天补完，已跳过已有附件的条目；任务在后台运行，可查状态/暂停
+- **115 风控冷却**：命中 770004 时按 60s→300s→900s→3600s 分级冷却，冷却期内已缓存直链仍可播放；可用 `POST /diag/cooldown/clear` 手动清除
 
 ### 故障排查
 
@@ -289,7 +296,7 @@ volumes:
 
 ## 状态
 
-v0.10.25：核心链路已在生产稳定运行——整理完成 → 生成 STRM（路径式签名 URL）→ 飞牛刷新 → 播放 302 直链。事件驱动 + 定时对账（`history` 补漏 / `scan` 一致性扫描）+ 附件补全 + 删除三重保护 + 通知 + 详情页可视化均已上线。
+v0.11.0：核心链路已在生产稳定运行——整理完成 → 生成 STRM（路径式签名 URL）→ 飞牛刷新 → 播放 302 直链。事件驱动 + 定时对账（`history` 补漏 / `scan` 一致性扫描）+ 附件补全 + 删除三重保护 + 通知 + 详情页可视化均已上线。
 
 - 已验证：内网/外网/安卓客户端播放与拖动进度条、MP 重启恢复、签名/过期/篡改拒绝、UA 绑定、对账补漏、改名/改分类清理、孤儿附件清理。
 - 剩余限制：无公网降级模式（模式 B）未实测；4K 高码率受 115 开放平台 ~1MB/s 限速（115 政策限制，插件侧无解）。

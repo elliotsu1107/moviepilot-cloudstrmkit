@@ -462,3 +462,187 @@ def probe_play_test(
 
     result["ok"] = True
     return finish()
+
+
+def build_health_report(
+    index: Any,
+    config: Any,
+    u115: Any,
+    reconciler: Any,
+    mapper: Any,
+    data_dir: Path,
+) -> Dict[str, Any]:
+    """
+    构建只读健康体检报告（九项语义）。
+
+    :param index: STRM 索引
+    :param config: 插件配置
+    :param u115: 115 客户端
+    :param reconciler: 对账器
+    :param mapper: 路径映射器
+    :param data_dir: 插件数据目录
+    :return: {status, checks, generated_at}
+    """
+    import shutil
+
+    checks: List[Dict[str, Any]] = []
+
+    def add(key: str, name: str, status: str, message: str, detail: Any = None) -> None:
+        checks.append(
+            {"key": key, "name": name, "status": status, "message": message, "detail": detail}
+        )
+
+    items = list(index.all_items()) if index is not None else []
+    total = len(items)
+
+    # 1) 索引加载状态
+    load_status = getattr(index, "load_status", "ok") if index is not None else "empty"
+    if load_status == "corrupt":
+        add("index", "索引加载", "error", "索引损坏，已备份为 index.json.bak 并清空，请执行对账重建")
+    elif total == 0:
+        add("index", "索引加载", "warn", "索引为空（0 条），请确认是否已执行对账")
+    else:
+        add("index", "索引加载", "ok", f"{total} 条")
+
+    # 2) STRM 文件缺失
+    if total == 0:
+        add("strm_files", "STRM 文件", "info", "索引为空，跳过检查")
+    else:
+        missing = 0
+        for item in items:
+            try:
+                if not Path(item.strm_path).exists():
+                    missing += 1
+            except Exception:  # noqa: BLE001 - 异常路径按缺失计
+                missing += 1
+        add(
+            "strm_files",
+            "STRM 文件",
+            "warn" if missing else "ok",
+            f"{missing} 个缺失" if missing else "全部存在",
+            {"missing": missing, "total": total},
+        )
+
+    # 3) 待确认删除
+    pending = 0
+    if reconciler is not None:
+        try:
+            pending = len(reconciler.list_pending())
+        except Exception:  # noqa: BLE001
+            pending = 0
+    add(
+        "pending_deletions",
+        "待确认删除",
+        "warn" if pending else "ok",
+        f"{pending} 条待人工确认" if pending else "无",
+    )
+
+    # 4) 上次对账时效（读文件，不读内存）
+    last_path = Path(data_dir) / "last_reconcile.json"
+    age_hours: Optional[float] = None
+    if last_path.exists():
+        try:
+            payload = json.loads(last_path.read_text(encoding="utf-8"))
+            stamp = str(payload.get("time") or "")
+            ts = time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
+        except Exception:  # noqa: BLE001 - 解析失败退回文件 mtime
+            ts = last_path.stat().st_mtime
+        age_hours = max(0.0, (time.time() - ts) / 3600)
+        if age_hours > 168:
+            status, message = "error", f"已 {age_hours:.0f} 小时未对账"
+        elif age_hours > 48:
+            status, message = "warn", f"已 {age_hours:.0f} 小时未对账"
+        else:
+            status, message = "ok", f"{age_hours:.1f} 小时前"
+        add("last_reconcile", "上次对账", status, message, {"age_hours": round(age_hours, 1)})
+    else:
+        add("last_reconcile", "上次对账", "warn", "尚无对账记录")
+
+    # 5) 磁盘空间
+    root = str(getattr(config, "strm_root_local", "") or "")
+    try:
+        usage = shutil.disk_usage(root)
+        free_gb = usage.free / 1024**3
+        if free_gb < 1:
+            status, message = "error", f"剩余 {free_gb:.1f} GB"
+        elif free_gb < 5:
+            status, message = "warn", f"剩余 {free_gb:.1f} GB"
+        else:
+            status, message = "ok", f"剩余 {free_gb:.0f} GB"
+        add("disk", "STRM 磁盘", status, message, {"free_gb": round(free_gb, 1)})
+    except Exception as err:  # noqa: BLE001
+        add("disk", "STRM 磁盘", "error", f"无法读取 {root or '(未配置)'}：{err}")
+
+    # 6) 路径映射覆盖率
+    if total == 0:
+        add("mapping", "路径映射", "info", "索引为空，跳过检查")
+    else:
+        unmapped = 0
+        for item in items:
+            try:
+                if mapper is None or mapper.map(item.pan_path) is None:
+                    unmapped += 1
+            except Exception:  # noqa: BLE001
+                unmapped += 1
+        add(
+            "mapping",
+            "路径映射",
+            "warn" if unmapped else "ok",
+            f"{unmapped} 条未映射" if unmapped else "全部已映射",
+            {"unmapped": unmapped, "total": total},
+        )
+
+    # 7) 附件覆盖率（info，不代表异常）
+    with_attachments = sum(1 for item in items if item.attachments)
+    dir_count = 0
+    if index is not None:
+        try:
+            dir_count = int(index.stats().get("dir_attachments", 0))
+        except Exception:  # noqa: BLE001
+            dir_count = 0
+    add(
+        "attachments",
+        "附件覆盖率",
+        "info",
+        f"{with_attachments}/{total} 条有附件，目录级记录 {dir_count}",
+        {"covered": with_attachments, "total": total, "dir_attachments": dir_count},
+    )
+
+    # 8) 115 授权状态（配置 + 最近错误码，不发请求）
+    source_storage = str(getattr(config, "source_storage", "") or "")
+    info = {}
+    if u115 is not None:
+        try:
+            info = u115.cooldown_info()
+        except Exception:  # noqa: BLE001
+            info = {}
+    remaining = int(info.get("cooldown_remaining") or 0)
+    last_code = info.get("last_error_code")
+    if not source_storage:
+        add("u115_auth", "115 授权", "warn", "未配置 115 存储名称")
+    elif last_code in (401, 403, 990001):
+        add("u115_auth", "115 授权", "error", f"最近换链错误码 {last_code}，请检查授权")
+    elif remaining > 0:
+        add("u115_auth", "115 授权", "warn", f"冷却中，剩余 {remaining} 秒：{info.get('reason') or ''}")
+    else:
+        add("u115_auth", "115 授权", "ok", f"存储 {source_storage}")
+
+    # 9) 飞牛实例配置（仅配置检查）
+    fnos_instance = str(getattr(config, "fnos_instance", "") or "")
+    add(
+        "fnos",
+        "飞牛实例",
+        "ok" if fnos_instance else "warn",
+        f"{fnos_instance}（仅配置检查）" if fnos_instance else "未配置飞牛实例",
+    )
+
+    overall = "ok"
+    if any(item["status"] == "error" for item in checks):
+        overall = "error"
+    elif any(item["status"] == "warn" for item in checks):
+        overall = "warn"
+    return {
+        "status": overall,
+        "checks": checks,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }

@@ -54,6 +54,7 @@ plugins.v3/cloudstrmkit/
 ├── redirect.py        # /play 实现：验签、UA 换链、缓存、限频、锁、302 响应、播放日志
 ├── u115.py            # 115 直链换取（宿主 token + 直连 API + 请求方 UA 绑定）与 pickcode 查询
 ├── attachments.py     # 刮削附属文件同步（115 → 本地 NFO/海报/字幕）+ 补全/孤儿清理
+├── backfill.py        # 附件补全后台任务（状态机/进度持久化/暂停/互斥）
 ├── fnos.py            # 飞牛刷新封装（去抖合并、路径映射、降级）
 ├── reconcile.py       # 对账：history/scan 两种模式、删除同步、待确认、历史持久化
 ├── diagnostics.py     # 诊断：整理事件记录
@@ -125,6 +126,7 @@ TransferComplete ──> strm.py（映射+写文件） ──> index.py（落库
 | `last_reconcile.json` | 最近一次对账结果（含补漏/清理/刷新明细） | 覆盖写 |
 | `reconcile_history.json` | 对账历史 | 最近 20 次 |
 | `play_logs.json` | 播放日志 | 最近 200 条，重启/重载保留 |
+| `backfill_state.json` | 附件补全任务状态与进度 | 覆盖写；重载后 running→interrupted |
 | `diag_events.json` | 整理事件诊断记录 | 最近若干条，可手动清空 |
 
 ### 3.3 直链缓存（内存）
@@ -159,7 +161,7 @@ value = {"url": ..., "expire_at": monotonic+ttl, "fetched_at": ...}
 
 - `init_plugin(config)`：加载配置 → 初始化索引/诊断/115 客户端/播放服务/对账器/通知器 → 注册事件处理器 → 由宿主按 `get_service` 注册定时任务。
 - `get_state()`：返回配置中的 `enabled`。
-- `get_api()`：注册 24 条路由（`/play` 匿名签名；其余 bear），完整清单见 4.11。
+- `get_api()`：注册 29 条路由（`/play` 匿名签名；其余 bear），完整清单见 4.11。
 - `get_service()`：返回 3 个 cron 任务——日常对账、定期一致性扫描、附件补全；`trigger` 必须是 `CronTrigger.from_crontab()` 对象（字符串会注册失败，v0.10.4 修复）。
 - `stop_service()`/`close()`：停止线程、保存索引；注意停止时会写回内存索引，迁移/修改索引必须走插件内部接口，避免旧实例回写覆盖。
 
@@ -237,6 +239,9 @@ GET/HEAD /api/v1/plugin/CloudStrmKit/play?f=&e=&sig=      # 查询串（兼容�
 - 限频：全局串行限频（默认 2 QPS，生产可调）；同一 `(pickcode, UA)` 缓存命中直接复用。
 - 缓存：默认 TTL 7200 秒，实际取配置 TTL 与直链 URL 内过期时间中较近者；换链失败自动重试一次。
 - 日志：`deque(maxlen=200)` + `play_logs.json` 持久化；同一片同一 IP 24 小时内只记一条，去重键无条件清理过期项。
+- 风控冷却：`770004` 触发分级退避（基数 `cooldown_seconds`，1/5/15/60 倍，上限 3600s）；`990001` 归授权错误不冷却；HTTP 429 短冷却 30s；缓存命中不受冷却影响；`Retry-After` 返回剩余秒。
+- single-flight：同一 `(pickcode, UA)` 并发只发一次换链，等待者复用结果；等待超时返回 503；锁在 finally 清理。
+- 计数：`chain_attempts`/`cache_hits`/`chain_failures`/`singleflight_waits` 通过 `/stats` 暴露。
 
 ### 4.6 飞牛刷新（`fnos.py`）
 
@@ -271,7 +276,7 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 
 `get_form`：Vuetify 折叠面板分组——概述、基础、路径、播放（302 与安全）、附属文件、对账。存储名与飞牛实例优先用下拉（读取宿主配置），无候选时退回文本框。
 
-`get_page`：统计卡片（索引/附属/pickcode/对账模式）、对账状态与最近明细、最近播放/最近生成（20 条滚动）、操作接口提示。
+`get_page`：统计卡片（索引/附属/pickcode/对账模式）、对账状态与最近明细、健康体检面板、对账趋势、最近播放/最近生成（20 条滚动）、操作接口提示。
 
 ### 4.9 刮削附属文件同步（`attachments.py`）
 
@@ -296,8 +301,10 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 **附件补全（backfill）**：
 
 - 遍历索引，本地缺少相关附件的条目从 115 补同步；已有附件的条目跳过。
-- 手动 `POST /attachments/backfill?limit=N`：同步执行，单次上限 200，默认 20，条目间隔 0.2 秒节流。
-- 定时任务 `attachment_backfill_cron`：每次处理 `attachment_backfill_limit` 条（默认 50）。
+- `POST /attachments/backfill?limit=N` 启动**后台任务**并立即返回；运行中重复触发返回"进行中"；单次上限 200，默认 20，条目间隔 0.2 秒节流。
+- `GET /attachments/backfill/status` 返回状态机与进度；`POST /attachments/backfill/pause` 在条目边界暂停。
+- 进度持久化 `backfill_state.json`；插件重载后标记 interrupted，不自动续跑。
+- 定时任务 `attachment_backfill_cron` 启动同一后台任务（与手动互斥）。
 - 大索引需分多天补齐；补全失败不阻塞播放主链路。
 
 **限频与性能**：
@@ -334,7 +341,9 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 | GET | `/delete/pending` | bear | 待确认删除列表 |
 | POST | `/delete/confirm` | bear | 确认删除挂起项 |
 | POST | `/delete/cancel` | bear | 取消删除 |
-| POST | `/attachments/backfill` | bear | 附件补全（`limit`） |
+| POST | `/attachments/backfill` | bear | 启动附件补全后台任务（`limit`） |
+| GET | `/attachments/backfill/status` | bear | 补全任务状态与进度 |
+| POST | `/attachments/backfill/pause` | bear | 请求暂停补全任务 |
 | GET | `/attachments/orphans` | bear | 孤儿附属文件扫描（只读） |
 | POST | `/attachments/cleanup` | bear | 确认清理孤儿附属文件（`paths`） |
 | GET | `/diag/event-log` | bear | 最近整理事件载荷 |
@@ -343,6 +352,9 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 | GET | `/diag/u115` | bear | 115 换链探针 |
 | GET | `/diag/u115-list` | bear | 115 目录列举诊断 |
 | GET | `/diag/reconcile-source` | bear | 对账数据源诊断 |
+| GET | `/diag/health` | bear | 九项健康体检（只读，60s 缓存） |
+| GET | `/diag/play-test` | bear | 只读播放自检（换链 + HEAD，不写索引/日志） |
+| POST | `/diag/cooldown/clear` | bear | 清除 115 风控冷却 |
 | GET | `/diag/notify-test` | bear | 通知服务测试 |
 | POST | `/diag/clear-events` | bear | 清空事件记录 |
 
@@ -365,7 +377,7 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 | `library_roots` | text | 空 | 对账用的 115 媒体库根路径，每行一个 |
 | `cache_ttl` | int | 7200 | 直链缓存秒数（自动受直链有效期约束） |
 | `qps` | float | 2.0 | 115 换链限频（每秒请求数） |
-| `cooldown_seconds` | int | 60 | 风控冷却秒数 |
+| `cooldown_seconds` | int | 60 | 风控冷却基数（秒）；连续 770004 按 1/5/15/60 倍退避，上限 3600 |
 | `secret` | string | 空（自动生成） | STRM 签名密钥 |
 | `copy_exts` | string | `nfo,jpg,jpeg,png,webp,srt,ass,ssa,sub` | 附属文件扩展名白名单 |
 | `attachment_max_mb` | int | 10 | 附属文件大小上限（MB） |
@@ -384,7 +396,7 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 | `notify_enabled` | bool | true | 对账完成/播放失败/生成异常通知 |
 | `debug` | bool | false | 调试日志 |
 
-> `web_channel_enabled` / `web_cookie`：配置模型中存在但当前版本未接入换链逻辑（预留）。115 网页版对大文件（>1GB）要求客户端下载，cookie 换链无法覆盖大文件播放，暂不启用。
+> v0.11.0 起已移除未接入的死配置 `web_channel_enabled`/`web_cookie`/`media_types`；115 网页版对大文件（>1GB）要求客户端下载，cookie 换链不适用于本场景。
 
 ---
 
@@ -424,7 +436,9 @@ if svc and hasattr(svc.instance, "refresh_library_by_items"):
 | MP 异步事件阻塞 | 整个宿主卡顿 | 事件只入队，重活在后台线程 |
 | 索引并发写损坏 | 数据不一致 | 原子写 + 锁 + 启动校验 + 对账重建 |
 | 飞牛版本升级改接口 | 刷新/播放异常 | 聚焦标准 STRM 302（官方能力），不依赖私有播放接口 |
-| 115 风控 | 播放失败 | 缓存、QPS 限频、冷却、错误分类 |
+| 115 风控 | 播放失败 | 缓存、QPS 限频、分级冷却、错误分类 |
+| 冷却误伤正常播放 | 整点不可播 | 缓存优先；仅 770004/429 冷却；手动清除；分级退避 |
+| 并发换链重复消耗限频 | 触发风控 | 同一 (pickcode, UA) single-flight；计数可观测 |
 | 115 全量扫描触发风控（770004，冷却 1 小时） | 对账/扫描失败 | `scan` 0.5 秒/目录节流、失败即中止、`scan` 跳过附件同步、每周低峰执行 |
 | 删除同步误删 | 丢失可用 STRM | 三重保护：批量阈值/比例挂起、逐条确认 115 不存在、异常中止；待确认列表人工复核 |
 | 115 开放平台限速（约 1MB/s） | 4K 高码率卡顿 | 政策限制，插件侧无解；建议 1080p 或 115 官方客户端 |

@@ -5,6 +5,28 @@
 >
 > 2026-11-29 维护接手：按 `package.v3.json` 的版本历史回填 v0.10.1–v0.10.23（此前本文档停留在 v0.10.0）。更早版本（≤ v0.9.1）中 `package.v3.json` 有记录而本文档未单列的，以 `package.v3.json` 的 `history` 为准。
 
+## [v0.11.0] - 2026-12-05
+
+### 新增
+
+- 115 风控分级冷却：`770004` 以 `cooldown_seconds` 为基数按 1/5/15/60 倍退避（上限 3600s），缓存命中不受冷却影响；新增 `POST /diag/cooldown/clear`。
+- 换链计数（`chain_attempts`/`cache_hits`/`chain_failures`/`singleflight_waits`）并通过 `/stats` 暴露。
+- 同一 `(pickcode, UA)` single-flight 去重；`GET /diag/play-test` 只读自检（不写索引/播放日志）。
+- 附件补全后台任务：`GET /attachments/backfill/status`、`POST /attachments/backfill/pause`、`backfill_state.json` 进度持久化、完成通知。
+- `GET /diag/health` 九项体检；详情页健康面板与对账趋势。
+
+### 修复
+
+- `confirm_pending` 引用未定义变量导致确认删除 500。
+- scan 节流参数在抢锁前被并发覆盖；`scan_ok` 部分成功仍允许删除。
+- 播放日志并发写固定临时文件、无锁。
+- 附属文件白名单遗漏目录级 NFO（`tvshow.nfo`/`season.nfo`/`seasonNN.nfo`）与 `<视频名>-xxx` 命名。
+- 清理未接入的死配置（`media_types`/`web_channel_enabled`/`web_cookie`）。
+
+### 测试
+
+- 新增 `tests/`（pytest）与 `requirements-dev.txt`，覆盖签名/映射/索引/对账删除/附件白名单/115 错误码与冷却/single-flight/play-test/backfill 状态/health。
+
 ## [v0.10.25] - 2026-12-05
 
 ### 修复

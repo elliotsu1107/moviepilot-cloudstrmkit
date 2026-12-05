@@ -107,6 +107,8 @@ class StrmIndex:
         self._lock = threading.RLock()
         self._items: Dict[str, IndexEntry] = {}
         self._dir_attachments: Dict[str, List[AttachmentEntry]] = {}
+        # 加载状态：empty（无文件）/ ok / corrupt（损坏已备份并清空）
+        self.load_status = "empty"
         self._load()
 
     # ------------------------------------------------------------------
@@ -166,6 +168,7 @@ class StrmIndex:
                 for key, value in raw_dirs.items()
                 if isinstance(value, list)
             }
+            self.load_status = "ok"
             logger.info(f"【CloudStrmKit】索引加载完成：{len(self._items)} 条")
         except Exception as err:  # noqa: BLE001 - 索引损坏需要兜底而不是阻断插件
             backup = self._path.with_suffix(".json.bak")
@@ -177,6 +180,7 @@ class StrmIndex:
                 logger.error(f"【CloudStrmKit】索引备份失败：{backup_err}")
             self._items = {}
             self._dir_attachments = {}
+            self.load_status = "corrupt"
 
     def _save_locked(self) -> None:
         """

@@ -22,9 +22,11 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .attachments import AttachmentSyncer
+from .backfill import BackfillTask
 from .config import CloudStrmKitConfig
 from .diagnostics import (
     DiagEventLog,
+    build_health_report,
     extract_transfer_fields,
     probe_play_test,
     probe_u115_download,
@@ -63,7 +65,7 @@ class CloudStrmKit(_PluginBase):
         "moviepilot-cloudstrmkit/main/assets/icon.png"
     )
     # 插件版本
-    plugin_version = "0.10.25"
+    plugin_version = "0.11.0"
     # 插件作者
     plugin_author = "elliotsu1107"
     # 作者主页
@@ -103,8 +105,9 @@ class CloudStrmKit(_PluginBase):
         :param config: 插件配置字典
         """
         self._config = self._parse_config(config)
-        self._last_backfill: Optional[Dict[str, Any]] = None
         data_dir = self.get_data_path()
+        self._data_dir = data_dir
+        self._health_cache: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
         self._index = StrmIndex(data_dir)
         self._diag = DiagEventLog(data_dir)
 
@@ -127,6 +130,7 @@ class CloudStrmKit(_PluginBase):
             log_path=data_dir / "play_logs.json",
         )
         self._attachments = AttachmentSyncer(self._config, self._u115, self._index)
+        self._backfill = BackfillTask(data_dir, self._attachments, self._notifier)
         self._reconciler = Reconciler(
             self._config,
             self._mapper,
@@ -200,6 +204,8 @@ class CloudStrmKit(_PluginBase):
         停止插件服务：停止后台线程与刷新器，保存索引并释放引用。
         """
         self._stop_event.set()
+        if self._backfill is not None:
+            self._backfill.stop(timeout=15)
         if self._fnos is not None:
             self._fnos.stop()
         if self._worker is not None and self._worker.is_alive():
@@ -210,6 +216,7 @@ class CloudStrmKit(_PluginBase):
             except Exception as err:  # noqa: BLE001 - 停止阶段不阻断宿主
                 logger.error(f"【CloudStrmKit】停止时保存索引失败：{err}")
         self._worker = None
+        self._backfill = None
         self._index = None
         self._play = None
         self._queue = None
@@ -307,16 +314,13 @@ class CloudStrmKit(_PluginBase):
         ).start()
 
     def _run_backfill_job(self) -> None:
-        """定时附件补全入口（同步执行，调度线程内完成）。"""
-        if self._attachments is None or not self._config.enabled:
+        """定时附件补全入口（启动后台任务，不阻塞调度线程）。"""
+        if self._backfill is None or not self._config.enabled:
             return
-        try:
-            result = self._attachments.backfill(
-                limit=self._config.attachment_backfill_limit, interval=0.2
-            )
-            self._last_backfill = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **result}
-        except Exception as err:  # noqa: BLE001
-            logger.error(f"【CloudStrmKit】定时附件补全失败：{err}")
+        if not self._backfill.start(
+            limit=self._config.attachment_backfill_limit, interval=0.2
+        ):
+            logger.info("【CloudStrmKit】定时附件补全：已有任务运行中，跳过")
 
     # ------------------------------------------------------------------
     # API
@@ -407,6 +411,14 @@ class CloudStrmKit(_PluginBase):
                 "auth": "bear",
                 "summary": "清空事件记录",
                 "description": "清空 T3 诊断事件记录",
+            },
+            {
+                "path": "/diag/health",
+                "endpoint": self.api_health,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "健康体检（只读）",
+                "description": "索引/STRM/待确认/对账时效/磁盘/映射/附件/115/飞牛九项检查",
             },
             {
                 "path": "/diag/play-test",
@@ -519,6 +531,22 @@ class CloudStrmKit(_PluginBase):
                 "auth": "bear",
                 "summary": "附件补全",
                 "description": "分批补全本地缺失的附属文件（limit 控制单次条目数）",
+            },
+            {
+                "path": "/attachments/backfill/status",
+                "endpoint": self.api_attachments_backfill_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "附件补全状态",
+                "description": "返回补全任务状态、进度与暂停标记",
+            },
+            {
+                "path": "/attachments/backfill/pause",
+                "endpoint": self.api_attachments_backfill_pause,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "暂停附件补全",
+                "description": "请求在条目边界暂停补全任务",
             },
             {
                 "path": "/attachments/orphans",
@@ -1100,22 +1128,47 @@ class CloudStrmKit(_PluginBase):
 
     def api_attachments_backfill(self, limit: int = 20) -> Dict[str, Any]:
         """
-        附件补全（同步执行，小批量；批量大请用定时任务）。
+        启动附件补全后台任务。
 
-        :param limit: 单次最多处理的条目数
+        :param limit: 单次最多处理的条目数（1–200）
         :return: 统一响应结构
         """
-        if self._attachments is None:
+        if self._backfill is None:
             return {"success": False, "message": "插件未初始化", "data": None}
         limit = max(1, min(200, int(limit or 20)))
-        logger.info(f"【CloudStrmKit】附件补全（同步）：limit={limit}")
-        try:
-            result = self._attachments.backfill(limit=limit, interval=0.2)
-        except Exception as err:  # noqa: BLE001
-            logger.error(f"【CloudStrmKit】附件补全异常：{err}")
-            return {"success": False, "message": f"附件补全失败：{err}", "data": None}
-        self._last_backfill = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), **result}
-        return {"success": True, "message": "", "data": result}
+        started = self._backfill.start(limit=limit, interval=0.2)
+        if not started:
+            return {
+                "success": False,
+                "message": "附件补全正在进行中",
+                "data": self._backfill.status(),
+            }
+        return {"success": True, "message": "补全任务已启动", "data": self._backfill.status()}
+
+    def api_attachments_backfill_status(self) -> Dict[str, Any]:
+        """
+        返回附件补全任务状态。
+
+        :return: 统一响应结构
+        """
+        if self._backfill is None:
+            return {"success": False, "message": "插件未初始化", "data": None}
+        return {"success": True, "message": "", "data": self._backfill.status()}
+
+    def api_attachments_backfill_pause(self) -> Dict[str, Any]:
+        """
+        请求暂停附件补全。
+
+        :return: 统一响应结构
+        """
+        if self._backfill is None:
+            return {"success": False, "message": "插件未初始化", "data": None}
+        accepted = self._backfill.pause()
+        return {
+            "success": accepted,
+            "message": "已请求暂停" if accepted else "当前没有运行中的补全任务",
+            "data": self._backfill.status(),
+        }
 
     def api_scan_orphans(self) -> Dict[str, Any]:
         """
@@ -1209,6 +1262,39 @@ class CloudStrmKit(_PluginBase):
             }
         result = self._attachments.cleanup_orphans(self._config.strm_root_local, files)
         return {"success": True, "message": "", "data": result}
+
+    def _health_report(self, force: bool = False) -> Dict[str, Any]:
+        """
+        返回健康体检报告（60 秒缓存）。
+
+        :param force: 是否跳过缓存
+        :return: 报告字典
+        """
+        now = time.monotonic()
+        cached_at, cached = self._health_cache
+        if not force and cached is not None and now - cached_at < 60:
+            return cached
+        report = build_health_report(
+            self._index,
+            self._config,
+            self._u115,
+            self._reconciler,
+            self._mapper,
+            self._data_dir,
+        )
+        self._health_cache = (now, report)
+        return report
+
+    def api_health(self, refresh: bool = False) -> Dict[str, Any]:
+        """
+        只读健康体检。
+
+        :param refresh: 是否强制刷新缓存
+        :return: 统一响应结构
+        """
+        if self._index is None:
+            return {"success": False, "message": "插件未初始化", "data": None}
+        return {"success": True, "message": "", "data": self._health_report(bool(refresh))}
 
     def api_play_test(self, id: str = "", ua: str = "") -> Dict[str, Any]:
         """
@@ -1916,6 +2002,28 @@ class CloudStrmKit(_PluginBase):
         :return: Vuetify 组件树
         """
         stats = self._index.stats() if self._index is not None else {}
+        status_icons = {"ok": "✅", "warn": "⚠️", "error": "❌", "info": "ℹ️"}
+        health_rows: List[tuple] = []
+        trend_rows: List[tuple] = []
+        try:
+            health = self._health_report()
+            health_rows = [
+                (item["name"], f"{status_icons.get(item['status'], '')} {item['message']}")
+                for item in health.get("checks", [])
+            ]
+        except Exception as err:  # noqa: BLE001 - 详情页渲染失败不影响插件
+            logger.warning(f"【CloudStrmKit】健康体检渲染失败：{err}")
+        if self._reconciler is not None:
+            try:
+                history = self._reconciler.load_history(limit=20)
+                trend_rows = [
+                    ("最近对账次数", f"{len(history)} 次"),
+                    ("累计补漏", f"{sum(int(i.get('generated') or 0) for i in history)} 条"),
+                    ("累计清理", f"{sum(int(i.get('removed') or 0) for i in history)} 条"),
+                    ("累计失败", f"{sum(int(i.get('failed') or 0) for i in history)} 条"),
+                ]
+            except Exception as err:  # noqa: BLE001
+                logger.warning(f"【CloudStrmKit】对账趋势渲染失败：{err}")
 
         def stat_card(icon: str, label: str, value: Any, color: str) -> dict:
             """构造统计卡片。"""
@@ -2162,6 +2270,24 @@ class CloudStrmKit(_PluginBase):
                             }
                         ],
                     ),
+                ],
+            },
+            {
+                "component": "VRow",
+                "content": [
+                    panel(
+                        "健康体检",
+                        "mdi-heart-pulse",
+                        kv_rows(health_rows)
+                        or [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption"},
+                                "text": "暂无体检结果",
+                            }
+                        ],
+                    ),
+                    panel("对账趋势", "mdi-chart-timeline-variant", kv_rows(trend_rows)),
                 ],
             },
             {
