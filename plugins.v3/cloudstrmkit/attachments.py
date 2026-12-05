@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Set
 
 from app.sdk.logging import logger
@@ -41,7 +42,13 @@ COMMON_NAMES: Set[str] = {
     "backdrops",
     "folder",
     "cover",
+    # 剧集目录级 NFO（SPEC 4.9 要求 tvshow.nfo / season.nfo / season01.nfo 等一并同步）
+    "tvshow",
+    "season",
 }
+
+# season01 / season1 形式
+_SEASON_PATTERN = re.compile(r"^season\d{1,2}$", re.IGNORECASE)
 
 
 def _is_common_attachment(name: str) -> bool:
@@ -52,7 +59,7 @@ def _is_common_attachment(name: str) -> bool:
     :return: 是否通用附属文件
     """
     stem = Path(name).stem.lower()
-    return stem in COMMON_NAMES
+    return stem in COMMON_NAMES or bool(_SEASON_PATTERN.fullmatch(stem))
 
 
 def _is_related_to_video(name: str, video_stem: str) -> bool:
@@ -68,8 +75,12 @@ def _is_related_to_video(name: str, video_stem: str) -> bool:
     attachment_stem = Path(name).stem
     if attachment_stem == video_stem:
         return True
-    # 同名前缀：<视频名>.zh.srt、<视频名>.nfo 等
-    return attachment_stem.startswith(video_stem + ".") or attachment_stem.startswith(video_stem + " ")
+    # 同名前缀：<视频名>.zh.srt、<视频名>.nfo、<视频名>-poster.jpg 等
+    return (
+        attachment_stem.startswith(video_stem + ".")
+        or attachment_stem.startswith(video_stem + " ")
+        or attachment_stem.startswith(video_stem + "-")
+    )
 
 
 class AttachmentSyncer:
