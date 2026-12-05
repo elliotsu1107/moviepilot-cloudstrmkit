@@ -215,11 +215,14 @@
 
 - **描述**：降低 115 风控误判与无效换链，提升播放失败时的可诊断性。
 - **规则**：
-  1. 115 业务错误码识别：`770004`（访问上限/频控）映射为限频并进入**全局冷却**（默认 3600 秒，可配）；`990001`（登录失效）映射为授权错误；未知码保留原始码与消息。
-  2. 冷却期内 `/play` 直接返回 503 + `Retry-After`，不再发起换链请求；冷却状态在详情页可见，并提供手动清除入口。
-  3. 同一 `(pickcode, UA)` 并发换链 single-flight：只允许一个请求在途，其余等待并复用结果，避免重复消耗限频。
-  4. 新增 `GET /diag/play-test?id=`：按索引条目用请求方/指定 UA 换链并 HEAD 探测直链，返回状态码、耗时、是否命中缓存、直链可用性；只读，不写索引。
-- **边界**：冷却只影响 115 换链请求，不影响 STRM 生成、对账与本地文件操作。
+  1. 错误码识别：`770004`（访问上限/频控）→ 限频冷却；`990001`（登录失效）→ 授权错误（502，不冷却）；HTTP 429 → 短冷却；网络/未知业务码 → 502，不冷却（保留原始码与消息）。
+  2. 冷却**分级退避**：以 `cooldown_seconds`（默认 60）为基数，连续第 1/2/3/4+ 次 770004 依次冷却 `base`、`base×5`、`base×15`、`base×60`（上限 3600 秒）；任意一次换链成功即清零。
+  3. **缓存优先**：`(pickcode, UA)` 命中缓存直接 302，冷却不影响已缓存直链；仅未命中且冷却中返回 503 + `Retry-After`（剩余秒数）。
+  4. 冷却状态在内存维护并暴露于 `/stats`（`cooldown_until`、`reason`、连续次数）；新增 `POST /diag/cooldown/clear` 手动清除。
+  5. 同一 `(pickcode, UA)` single-flight：并发只允许一个换链在途，等待者复用结果；leader 失败传播；等待超时（20 秒）返回 503；锁在 finally 清理。
+  6. 新增 `GET /diag/play-test?id=&ua=`：只读自检（不回填 pickcode、不写索引、不写播放日志），返回 `status`、`elapsed_ms`、`cached`、`head_status`、脱敏后的直链 host；受冷却约束。
+  7. 增加 `chain_attempts`、`cache_hits`、`chain_failures` 计数（`/stats` 可见），供并发验收与风控观察。
+- **边界**：冷却作用于「换链与附件下载」；`scan`/`get_pickcode` 走宿主 `U115Pan`，不在冷却内，仍依赖既有「失败即中止」保护；不把冷却称为"全局"。
 - **依赖**：115 开放平台错误码；`u115.py` 单点封装。
 
 ### F15 附件补全体验（v0.11.0）
@@ -227,30 +230,41 @@
 - **描述**：把附件补全从"请求内同步阻塞"改为可见、可控的后台任务。
 - **规则**：
   1. `POST /attachments/backfill` 启动后台任务并立即返回；运行中重复触发返回"正在进行中"。
-  2. `GET /attachments/backfill/status` 返回状态与进度：总条目、已处理、跳过（已有附件）、成功、失败、开始/更新时间、是否运行中、是否暂停。
-  3. 进度持久化 `backfill_state.json`，插件重载后仍可查看（不自动续跑）。
-  4. `POST /attachments/backfill/pause` 请求暂停，任务在条目边界停止并落盘状态；再次启动即续跑。
-  5. `?mode=priority`：电影优先、条目创建时间倒序；默认按索引顺序。
-  6. 任务完成推送汇总通知（受 `notify_enabled` 控制）。
-- **边界**：定时任务与手动任务互斥（同一时间只允许一个补全任务）；补全失败不阻塞播放主链路。
+  2. `GET /attachments/backfill/status` 返回：`state`（idle/running/pausing/paused/completed/failed/interrupted）、`total_snapshot`、`processed`、`skipped_existing`、`skipped_missing_dir`、`synced_videos`、`synced_files`、`failed`、`started_at`、`updated_at`、`paused`。
+  3. 进度持久化 `backfill_state.json`（原子写、带 schema_version）；插件重载后 `running=false`、`interrupted=true`，不自动续跑。
+  4. `POST /attachments/backfill/pause` 请求暂停，任务在**条目边界**停止并落盘；再次启动即续跑。
+  5. 手动/定时/事件驱动/对账附件同步共用同一任务锁，同一时间只允许一个补全任务。
+  6. 任务完成推送汇总通知（`notify_enabled=true` 且宿主已配置渠道时；否则记 N/A）。
+- **边界**：优先级模式（电影优先）移入 v0.11.1，待 `media_type` 归一化后实现；补全失败不阻塞播放主链路。
+- **依赖**：索引、附件白名单、115 换链。
 
 ### F16 健康体检与趋势（v0.11.0）
 
-- **描述**：提供一键体检与对账趋势，减少靠日志排查。
+- **描述**：提供可判定的一键体检与对账趋势。
 - **规则**：
-  1. 新增 `GET /diag/health`，返回逐项检查：索引加载与条数、STRM 文件缺失数、附件覆盖率、115 token 可用性、飞牛实例可达性、路径映射覆盖率、待确认删除数、上次对账时效、STRM 目录磁盘空间；每项 `ok/warn/error` + 说明。
-  2. 详情页新增健康面板（红黄绿）与"立即体检"入口。
-  3. 详情页展示对账趋势：最近 20 次的补漏/清理/失败数量汇总。
-  4. 可选每日摘要通知：`digest_cron`（默认空=关闭）触发时推送生成/失败/播放失败/补全进度摘要。
-- **边界**：体检只读，不修改索引/STRM/配置；115 token 检查允许一次轻量请求。
+  1. 新增 `GET /diag/health`，逐项返回 `status`（ok/warn/error/info）、`message`、`detail`：
+     1) 索引加载状态（正常/从备份恢复/损坏清空）与条数；
+     2) STRM 文件缺失数（全量 `exists` 统计）；
+     3) 待确认删除数；
+     4) 上次对账时效（读 `last_reconcile.json`，非内存）；
+     5) STRM 目录磁盘空间（<1GB error、<5GB warn）；
+     6) 路径映射覆盖率（分母=索引条目；0 条时 info）；
+     7) 附件覆盖率（info，并注明"已知待补全"不代表异常）；
+     8) 115 授权状态（配置存在性 + 最近一次换链错误码，不做网络请求）；
+     9) 飞牛实例配置/方法可用性（仅配置检查）。
+  2. 详情页新增健康面板（红黄绿）与对账趋势（最近 20 次补漏/清理/失败汇总）。
+  3. 健康结果缓存 60 秒，避免每次渲染全量扫描；不返回完整 115 路径与直链。
+- **边界**：体检只读；不做任何写索引/STRM/配置或 115 网络请求。
+- **说明**：每日摘要 `digest_cron` 移入 v0.11.1（当前无按天聚合数据源）。
 
 ### F17 质量与测试（v0.11.0）
 
-- **描述**：为核心逻辑建立可重复运行的单元测试，降低回归风险。
+- **描述**：先建立可重复运行的测试基线，再改动核心链路。
 - **规则**：
-  1. 新增 `tests/`（pytest），不依赖 MoviePilot 运行时（对宿主模块做最小桩）。
-  2. 覆盖：STRM 签名/验签与 URL 形态、路径映射（最长前缀/未命中）、索引原子写与损坏恢复、对账差异与删除三重保护、附件白名单与补全选择、115 错误码映射与缓存键。
-  3. 验收以 `pytest -q` 全绿为准，并记录核心模块覆盖率。
+  1. 新增 `tests/`（pytest）与 `requirements-dev.txt`（pytest、pytest-cov、pydantic、fastapi、apscheduler）；`conftest.py` 注入 `app.schemas.types`、`app.sdk.events`、`app.sdk.logging`、`app.sdk.plugin` 最小桩。
+  2. 基线用例先行：签名/验签与 URL 形态、路径映射、索引原子写与损坏恢复、对账差异与删除保护、附件白名单、115 错误码与缓存键、播放日志并发写。
+  3. 新增逻辑用例：冷却分级、缓存优先、single-flight、play-test 只读、backfill 状态机、health 判定。
+  4. 验收命令 `python -m pytest -q`；覆盖率范围：核心 8 模块 ≥70%、v0.11.0 新增逻辑 ≥80%，排除 `__init__.py`。
 
 ---
 
@@ -281,10 +295,12 @@
 | A19 | 播放日志持久化 | 重启/重载后 `play_logs.json` 保留最近日志；同片 24h 重复请求不重复记录 | 文件内容 + `/play/logs` |
 | A20 | 索引迁移与 pickcode 回填 | `/diag/migrate-path` 迁移后路径正确、`/rebuild` 重写成功；`/diag/backfill-pickcode` 回填缺失 pickcode | 接口返回 + 索引内容 |
 | A21 | 通知 | 对账变化/播放失败/生成异常推送通知渠道，同类告警冷却去重；未配置渠道时静默降级 | `/diag/notify-test` 返回 + 通知截图 |
-| A22 | 风控与换链稳定性 | 模拟 770004 → 503 + Retry-After 且冷却期内无新换链请求；并发 5 次同一文件播放 → 仅 1 次换链；`/diag/play-test` 返回结构化结果 | 日志 + 接口返回 |
-| A23 | 附件补全可控 | 启动立即返回；status 进度递增；pause 在条目边界停止；重载后状态保留；priority 顺序正确；完成收到通知 | 接口返回 + 状态文件 |
-| A24 | 健康体检 | 正常环境 `/diag/health` 全 ok；构造索引缺失/STRM 缺失/路径映射缺失时对应项为 warn/error | 接口返回 + 构造场景 |
-| A25 | 单元测试 | `pytest -q` 全绿；覆盖上述模块；无宿主运行时依赖 | 测试输出 |
+| A22a | 冷却与错误码 | 单元/集成（monkeypatch `_request_downurl`）：770004 → 503 + `Retry-After` 剩余秒；连续 770004 冷却 60→300→900→3600；990001 → 502 不冷却；429 短冷却；冷却期缓存命中仍 302；清除冷却后恢复 | pytest + 接口返回 |
+| A22b | 并发换链 | 清缓存后 5 并发同一 `(pickcode, UA)` → `chain_attempts=1`、`cache_hits≥4`；等待超时返回 503；无锁残留 | `/stats` 计数 + 命令输出 |
+| A22c | 播放自检只读 | `/diag/play-test` 返回结构化 JSON；索引/play_logs 文件前后哈希不变；生产只观察不主动触发 770004 | 接口返回 + 哈希对比 |
+| A23 | 附件补全可控 | status schema 完整；计数守恒（total=processed+skipped+failed 等）；pause 在条目边界生效（≤1 条目延迟）；重载后 running=false/interrupted=true；完成通知或 N/A | 接口返回 + 状态文件 |
+| A24 | 健康体检 | 正常环境无 error；构造索引损坏/STRM 缺失/路径映射缺失时对应项为 warn/error 且有说明；附件覆盖率为 info；耗时 <2s | 接口返回 + 构造场景 |
+| A25 | 单元测试 | `python -m pytest -q` 全绿；核心 8 模块 ≥70%、新增逻辑 ≥80%；conftest 桩清单与无宿主依赖证明 | 测试输出 + 覆盖率报告 |
 
 **未通过项处理**：先修复再复验；确因飞牛侧限制（如 FN ID 中继）接受的偏差，写入本文件"已知限制"章节，不得静默放过。
 
